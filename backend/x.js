@@ -3,6 +3,7 @@
  */
 const crypto = require('crypto');
 const axios = require('axios');
+const { scoreSocialComment } = require('./socialScoring');
 const store = require('./xStore');
 const leadsCrm = require('./leadsCrm');
 
@@ -189,29 +190,12 @@ async function fetchRecentMentions() {
 }
 
 async function scoreMention(vertex, mention) {
-  const agentFramework = require('./agentFramework');
   const scored = await vertex.generateSocialReply({
     platform: 'X Mention',
     customerComment: mention.text,
   });
-  const signals = agentFramework.detectSignals(mention.text);
-  const isPraise = agentFramework.PRAISE_PATTERN.test(String(mention.text || '').trim());
-  const intent = isPraise ? 'SOCIAL_ENGAGEMENT' : 'GENERAL_QUERY';
-  const temperature =
-    scored.leadTemperature === 'hot' || scored.leadTemperature === 'warm' || scored.leadTemperature === 'cold'
-      ? scored.leadTemperature
-      : 'warm';
-  const llmScore = Number.isFinite(Number(scored.leadScore))
-    ? Math.max(0, Math.min(100, Math.round(Number(scored.leadScore))))
-    : 55;
-  const ruleScore = agentFramework.calculateRuleScore({ signals });
-  const score = Math.round(ruleScore * 0.5 + llmScore * 0.5);
-  const captureLead = agentFramework.shouldCaptureLead({
-    intent,
-    message: mention.text,
-    signals,
-    confidence: isPraise ? 0.9 : 0.5,
-  });
+  // Rule + model blend lives in one place (socialScoring.js); the Python AI service decides when enabled.
+  const verdict = await scoreSocialComment(mention.text, scored, { temperatureFallback: false });
 
   return {
     id: `x-${mention.id}`,
@@ -219,11 +203,11 @@ async function scoreMention(vertex, mention) {
     source: 'x',
     platform: 'X (Twitter)',
     customerComment: mention.text,
-    temperature: agentFramework.temperatureFromScore(score),
-    score,
-    scoreBand: agentFramework.scoreBandFromScore(score),
-    intent,
-    captureLead,
+    temperature: verdict.temperature,
+    score: verdict.score,
+    scoreBand: verdict.scoreBand,
+    intent: verdict.intent,
+    captureLead: verdict.captureLead,
     intentSummary: scored.intentSummary || 'Scored from X mention.',
     recommendedProduct: scored.productRecommendation?.name,
     suggestedReply: scored.suggestedReply,

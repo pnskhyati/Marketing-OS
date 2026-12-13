@@ -9,7 +9,7 @@
     "test:seo-geo": "node seoGeo/scoring.test.js",
     "test:knowledge": "node knowledge/knowledge.test.js && node knowledge/hardening.test.js && node knowledge/feedback.test.js && node rag.delegate.test.js",
     "test:tenancy": "node tenancy.test.js",
-    "test:leadai": "node leadAI.delegate.test.js",
+    "test:leadai": "node leadAI.delegate.test.js && node socialScoring.test.js",
     "test:vertex": "node vertexAi.delegate.test.js",
     "test": "npm run test:knowledge && npm run test:tenancy && npm run test:leadai && npm run test:vertex && npm run test:social && npm run test:seo-geo",
     "eval:rag": "node knowledge/eval.js",

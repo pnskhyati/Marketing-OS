@@ -3,6 +3,7 @@
  */
 const axios = require('axios');
 const oauthState = require('./oauthState');
+const { scoreSocialComment } = require('./socialScoring');
 const store = require('./facebookStore');
 const leadsCrm = require('./leadsCrm');
 
@@ -192,37 +193,13 @@ async function fetchRecentComments(limitPosts = 10) {
   return comments;
 }
 
-function normalizeTemperature(value) {
-  const v = String(value || '').toLowerCase();
-  if (v === 'hot' || v === 'warm' || v === 'cold') return v;
-  return 'warm';
-}
-
 async function scoreComment(vertex, comment) {
-  const agentFramework = require('./agentFramework');
   const scored = await vertex.generateSocialReply({
     platform: 'Facebook Comment',
     customerComment: comment.text,
   });
-  const signals = agentFramework.detectSignals(comment.text);
-  const isPraise = agentFramework.PRAISE_PATTERN.test(String(comment.text || '').trim());
-  const intent = isPraise ? 'SOCIAL_ENGAGEMENT' : 'GENERAL_QUERY';
-  const temperature = normalizeTemperature(scored.leadTemperature);
-  const llmScore = Number.isFinite(Number(scored.leadScore))
-    ? Math.max(0, Math.min(100, Math.round(Number(scored.leadScore))))
-    : temperature === 'hot'
-      ? 85
-      : temperature === 'cold'
-        ? 25
-        : 55;
-  const ruleScore = agentFramework.calculateRuleScore({ signals });
-  const score = Math.round(ruleScore * 0.5 + llmScore * 0.5);
-  const captureLead = agentFramework.shouldCaptureLead({
-    intent,
-    message: comment.text,
-    signals,
-    confidence: isPraise ? 0.9 : 0.5,
-  });
+  // Rule + model blend lives in one place (socialScoring.js); the Python AI service decides when enabled.
+  const verdict = await scoreSocialComment(comment.text, scored, { temperatureFallback: true });
 
   return {
     id: `fb-${comment.id}`,
@@ -230,11 +207,11 @@ async function scoreComment(vertex, comment) {
     source: 'facebook',
     platform: 'Facebook',
     customerComment: comment.text,
-    temperature: agentFramework.temperatureFromScore(score),
-    score,
-    scoreBand: agentFramework.scoreBandFromScore(score),
-    intent,
-    captureLead,
+    temperature: verdict.temperature,
+    score: verdict.score,
+    scoreBand: verdict.scoreBand,
+    intent: verdict.intent,
+    captureLead: verdict.captureLead,
     intentSummary: scored.intentSummary || 'Scored from Facebook comment.',
     recommendedProduct: scored.productRecommendation?.name,
     suggestedReply: scored.suggestedReply,

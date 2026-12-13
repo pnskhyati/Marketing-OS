@@ -8,12 +8,46 @@ from __future__ import annotations
 
 from typing import Any
 
-from ._js import MISSING, clamp, is_finite, js_number, js_or, js_re, js_round, js_str, js_truthy
+from ._js import MISSING, clamp, is_finite, js_number, js_or, js_re, js_round, js_str, js_trim, js_truthy
 from .llm import JsonGenerator
 from .scoring import (
-    HANDOFF_INTENTS, INTENTS, band_from_score, calculate_rule_score, decide_inbound_action,
-    detect_score_signals, input_guardrail, should_capture_lead, temperature_from_band,
+    HANDOFF_INTENTS, INTENTS, PRAISE_PATTERN, band_from_score, calculate_rule_score, decide_inbound_action,
+    detect_score_signals, input_guardrail, score_band_from_score, should_capture_lead, temperature_from_band,
+    temperature_from_score,
 )
+
+def social_comment_score(
+    text: Any, llm_score: Any = MISSING, llm_temperature: Any = MISSING, temperature_fallback: bool = True
+) -> dict:
+    """Blend rules and model score for a public comment/mention (Facebook, Instagram, X).
+
+    Mirrors scoreComment() in facebook.js / instagram.js / x.js. When the model gave no usable score:
+    Facebook/Instagram fall back by temperature (hot 85, cold 25, else 55); X always uses 55
+    (`temperature_fallback=False`).
+    """
+    signals = detect_score_signals(text)
+    is_praise = bool(PRAISE_PATTERN.search(js_trim(js_str(text))))
+    intent = "SOCIAL_ENGAGEMENT" if is_praise else "GENERAL_QUERY"
+    raw_temp = ""
+    if llm_temperature is not MISSING and js_truthy(llm_temperature):
+        raw_temp = js_str(llm_temperature).lower() if temperature_fallback else llm_temperature
+    temp = raw_temp if raw_temp in ("hot", "warm", "cold") else "warm"
+    n = js_number(llm_score)
+    if is_finite(n):
+        model_score = int(clamp(js_round(n), 0, 100))
+    elif temperature_fallback:
+        model_score = 85 if temp == "hot" else 25 if temp == "cold" else 55
+    else:
+        model_score = 55
+    score = js_round(calculate_rule_score(signals) * 0.5 + model_score * 0.5)
+    return {
+        "intent": intent,
+        "score": score,
+        "scoreBand": score_band_from_score(score),
+        "temperature": temperature_from_score(score),
+        "captureLead": should_capture_lead(intent, text, signals, 0.9 if is_praise else 0.5),
+    }
+
 
 _GROWTH_HANDOFF = js_re(r"\b(complaint|refund|lawyer|speak to (a )?human|talk to (a )?person)\b")
 

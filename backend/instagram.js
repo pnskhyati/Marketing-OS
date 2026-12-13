@@ -5,6 +5,7 @@
  * Optional: META_IG_AUTH_MODE=facebook for classic Page-linked Facebook Login.
  */
 const axios = require('axios');
+const { scoreSocialComment } = require('./socialScoring');
 const store = require('./instagramStore');
 const leadsCrm = require('./leadsCrm');
 const workspaceContext = require('./workspaceContext');
@@ -543,38 +544,14 @@ async function fetchRecentComments(limitMedia = 8) {
   return comments;
 }
 
-function normalizeTemperature(value) {
-  const v = String(value || '').toLowerCase();
-  if (v === 'hot' || v === 'warm' || v === 'cold') return v;
-  return 'warm';
-}
-
 async function scoreComment(vertex, comment) {
-  const agentFramework = require('./agentFramework');
   const details = {
     platform: 'Instagram Comment',
     customerComment: comment.text,
   };
   const scored = await vertex.generateSocialReply(details);
-  const signals = agentFramework.detectSignals(comment.text);
-  const isPraise = agentFramework.PRAISE_PATTERN.test(String(comment.text || '').trim());
-  const intent = isPraise ? 'SOCIAL_ENGAGEMENT' : 'GENERAL_QUERY';
-  const temperature = normalizeTemperature(scored.leadTemperature);
-  const llmScore = Number.isFinite(Number(scored.leadScore))
-    ? Math.max(0, Math.min(100, Math.round(Number(scored.leadScore))))
-    : temperature === 'hot'
-      ? 85
-      : temperature === 'cold'
-        ? 25
-        : 55;
-  const ruleScore = agentFramework.calculateRuleScore({ signals });
-  const score = Math.round(ruleScore * 0.5 + llmScore * 0.5);
-  const captureLead = agentFramework.shouldCaptureLead({
-    intent,
-    message: comment.text,
-    signals,
-    confidence: isPraise ? 0.9 : 0.5,
-  });
+  // Rule + model blend lives in one place (socialScoring.js); the Python AI service decides when enabled.
+  const verdict = await scoreSocialComment(comment.text, scored, { temperatureFallback: true });
 
   return {
     id: `ig-${comment.id}`,
@@ -582,11 +559,11 @@ async function scoreComment(vertex, comment) {
     source: 'instagram',
     platform: 'Instagram',
     customerComment: comment.text,
-    temperature: agentFramework.temperatureFromScore(score),
-    score,
-    scoreBand: agentFramework.scoreBandFromScore(score),
-    intent,
-    captureLead,
+    temperature: verdict.temperature,
+    score: verdict.score,
+    scoreBand: verdict.scoreBand,
+    intent: verdict.intent,
+    captureLead: verdict.captureLead,
     intentSummary: scored.intentSummary || 'Scored from Instagram comment.',
     recommendedProduct: scored.productRecommendation?.name,
     suggestedReply: scored.suggestedReply,

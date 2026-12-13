@@ -467,42 +467,19 @@ function mountRoutes(app, { vertex, requireAuth, aiLimiter } = {}) {
       res.json({ success: true, data });
     } catch (err) {
       console.error('[LeadAgent]', err.message);
-      const transcript = [
-        ...((req.body.history || []).map(
-          (m) => `${m.role === 'user' ? 'Customer' : 'Agent'}: ${m.text}`
-        )),
-        `Customer: ${req.body.message || ''}`,
-      ].join('\n');
       agentAudit.appendAudit({
         action: 'chat_error',
         status: 'FAILED',
         result: { error: err.message },
         agent_version: policyEngine.AGENT_VERSION,
       });
-      res.json({
-        success: true,
-        data: {
-          reply:
-            "Thanks for your message — tell me a bit more about what you need and I'll help or connect you with our team.",
-          needsHandoff: false,
-          captureLead: false,
-          handoffReason: '',
-          handoffEmail: handoffEmail(),
-          leadTemperature: 'warm',
-          leadScore: 50,
-          scoreBand: 'warm',
-          intent: 'GENERAL_QUERY',
-          intentConfidence: 0.3,
-          intentSummary: String(req.body.message || '').slice(0, 160),
-          nextBestAction: 'Clarify customer need',
-          conversationState: 'AI_ACTIVE',
-          policyDecision: 'ALLOW',
-          emailSubject: 'Tecavy lead handoff',
-          emailBody: `Hi specialist,\n\nAgent hit a temporary error. Transcript:\n\n${transcript}\n`,
-          usedDocs: [],
-          retrievedCount: 0,
-          recovered: true,
-        },
+      // Be honest: no invented reply, score or classification. The visitor is told the agent is
+      // unavailable and given the handoff inbox so they can still reach a person.
+      res.status(503).json({
+        success: false,
+        error: 'The assistant is temporarily unavailable. Please try again in a moment or contact our team directly.',
+        retryable: true,
+        handoffEmail: handoffEmail(),
       });
     }
   });

@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
 from . import classify, lifecycle, scoring
+from ._js import MISSING
 from .llm import JsonGenerator, ModelFailure, ModelUnavailable, default_generator
 
 log = logging.getLogger("ai-service.leads")
@@ -60,6 +61,25 @@ def score(req: ScoreReq) -> dict:
     _log("score", req)
     signals = scoring.detect_score_signals(req.message, req.history)
     return {"signals": signals, "scoring": scoring.compute_explainable_score(signals, req.previous_score)}
+
+
+class SocialCommentReq(Req):
+    text: Any = ""
+    lead_score: Any = None
+    lead_temperature: Any = None
+    temperature_fallback: bool = True
+
+
+@router.post("/social-comment")
+def social_comment(req: SocialCommentReq) -> dict:
+    _log("social_comment", req)
+    sent = req.model_fields_set
+    return classify.social_comment_score(
+        req.text,
+        req.lead_score if "lead_score" in sent else MISSING,
+        req.lead_temperature if "lead_temperature" in sent else MISSING,
+        req.temperature_fallback,
+    )
 
 
 class DecideReq(Req):
