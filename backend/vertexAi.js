@@ -862,24 +862,124 @@ function getStatus() {
   };
 }
 
+// ---------------------------------------------------------------------------------------------
+// Optional delegation to the Python AI service (ai-service/). When AI_SERVICE_URL is unset every
+// function below is the JS implementation above, unchanged. When set, the model-calling functions
+// are served by Python; the company voice is resolved here (Node owns workspace state) and sent as
+// `voice`. getClient / getStatus / formatVertexError stay local: they are synchronous, and
+// getClient is still used in-process by knowledge/embeddings.js. generatePromoVideo stays JS-only.
+// ---------------------------------------------------------------------------------------------
+const aiService = require('./aiService');
+
+function workspaceId() {
+  try {
+    return require('./workspaceContext').current();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Call a Python route; failures keep the Error shape callers already handle (message, status, rateLimited). */
+async function remote(route, body) {
+  try {
+    return await aiService.post(`/v1/vertex/${route}`, body, { workspaceId: workspaceId() });
+  } catch (err) {
+    if (err instanceof aiService.AiServiceError) {
+      throw Object.assign(new Error(err.message), { status: err.status, rateLimited: err.status === 429 });
+    }
+    throw err;
+  }
+}
+
+const voiceFor = (d = {}) => getCompanyVoice({ voiceMode: d.voiceMode || 'company', tone: d.tone, customTone: d.customTone });
+
+/** Use `viaPython` when the service is configured, otherwise the original JS function. */
+const delegating = (jsImpl, viaPython) => (...args) => (aiService.enabled() ? viaPython(...args) : jsImpl(...args));
+
+const snakeImages = (images) => (images || []).map((i) => ({ mime_type: i.mimeType, data: i.data }));
+
+const delegated = {
+  generateText: delegating(generateText, async (prompt, { systemInstruction, responseSchema, tools, thinkingLevel } = {}) => {
+    const out = await remote('text', {
+      prompt,
+      system_instruction: systemInstruction,
+      response_schema: responseSchema,
+      tools,
+      thinking_level: thinkingLevel,
+    });
+    // Callers only read candidates[0].groundingMetadata from `response`.
+    return { response: { candidates: [{ groundingMetadata: out.grounding || undefined }] }, text: out.text };
+  }),
+  generateJson: delegating(generateJson, async (prompt, responseSchema, systemInstruction, { thinkingLevel } = {}) =>
+    (await remote('json', { prompt, response_schema: responseSchema, system_instruction: systemInstruction, thinking_level: thinkingLevel })).result
+  ),
+  generateImage: delegating(generateImage, async (prompt, style = null, { aspectRatio } = {}) =>
+    (await remote('image', {
+      prompt,
+      style: style ? { text: style.text || '', refs: snakeImages(style.refs) } : undefined,
+      aspect_ratio: aspectRatio,
+    })).image_url
+  ),
+  describeImagesJson: delegating(describeImagesJson, async ({ images, prompt, schema }) =>
+    (await remote('describe-images', { images: snakeImages(images), prompt, schema })).result
+  ),
+  ocrDocument: delegating(ocrDocument, async ({ buffer, mimeType }) =>
+    (await remote('ocr', { data_b64: Buffer.from(buffer).toString('base64'), mime_type: mimeType })).text
+  ),
+  generateContentIdeas: delegating(generateContentIdeas, async (details) =>
+    (await remote('content-ideas', {
+      product: details.product, goal: details.goal, audience: details.audience, platform: details.platform, voice: voiceFor(details),
+    })).result
+  ),
+  generateTopicSocialPack: delegating(generateTopicSocialPack, async (opts = {}) =>
+    (await remote('topic-social-pack', {
+      topic: opts.topic || '',
+      product: opts.product,
+      audience: opts.audience,
+      platforms: Array.isArray(opts.platforms) && opts.platforms.length ? opts.platforms : undefined,
+      post_count: Number(opts.postCount) || undefined,
+      format_hint: opts.formatHint,
+      voice: voiceFor(opts),
+    })).result
+  ),
+  generateSocialReply: delegating(generateSocialReply, async (details) =>
+    (await remote('social-reply', { platform: details.platform, customerComment: details.customerComment, voice: voiceFor(details) })).result
+  ),
+  generateProductShowcase: delegating(generateProductShowcase, async (productName) =>
+    (await remote('product-showcase', { product_name: String(productName) })).result
+  ),
+  generateCampaignPlan: delegating(generateCampaignPlan, async (brief) =>
+    (await remote('campaign-plan', { brief: String(brief || ''), voice: getCompanyVoice() })).result
+  ),
+  chatWithCopilot: delegating(chatWithCopilot, async (history, newMessage) =>
+    (await remote('copilot-chat', {
+      history: (history || []).map((m) => ({ role: m.role, text: m.text })),
+      message: newMessage,
+      voice: getCompanyVoice(),
+    })).result
+  ),
+  generateLinkedInPosts: delegating(generateLinkedInPosts, async ({ sourceType, data, preferences, postCount, voiceMode, customTone }) =>
+    (await remote('linkedin-posts', {
+      source_type: sourceType,
+      data,
+      preferences,
+      post_count: Number(postCount) || undefined,
+      voice: getCompanyVoice({ voiceMode: voiceMode || preferences?.voiceMode || 'company', tone: preferences?.tone, customTone: customTone || preferences?.customTone }),
+    })).result
+  ),
+  generateLinkedInImage: delegating(generateLinkedInImage, async (imagePrompt) =>
+    (await remote('linkedin-image', { image_prompt: String(imagePrompt || '') })).image_url
+  ),
+  generateInsights: delegating(generateInsights, async (posts) => (await remote('insights', { posts: posts || [] })).result),
+  runGeoCitationSample: delegating(runGeoCitationSample, async (userPrompt) =>
+    (await remote('geo-citation-sample', { prompt: String(userPrompt || '') })).result
+  ),
+};
+
 module.exports = {
   getClient,
-  ocrDocument,
   getStatus,
   formatVertexError,
-  runGeoCitationSample,
-  generateText,
-  generateJson,
-  generateImage,
-  describeImagesJson,
   generatePromoVideo,
-  generateContentIdeas,
-  generateTopicSocialPack,
-  generateSocialReply,
-  generateProductShowcase,
-  generateCampaignPlan,
-  chatWithCopilot,
-  generateLinkedInPosts,
-  generateLinkedInImage,
-  generateInsights,
+  ...delegated,
 };

@@ -144,7 +144,7 @@ function detectConflicts(vertex, { docId }, ws) {
     const pairs = [];
     const seen = new Set();
     for (const chunk of fresh) {
-      const similar = rag.similarChunks(chunk, { ws: workspace, exclude: (c) => c.sourceDocId === docId, k: 3 });
+      const similar = await rag.similarChunksRemote(chunk, { ws: workspace, excludeSourceDocId: docId, k: 3 });
       for (const hit of similar) {
         const other = byId.get(hit.chunk.id);
         if (!other) continue;

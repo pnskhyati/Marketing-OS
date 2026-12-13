@@ -12,6 +12,51 @@ const policyEngine = require('./policyEngine');
 const agentAudit = require('./agentAudit');
 
 const { handoffEmail } = require('./leadAgent');
+const aiService = require('./aiService');
+
+/** Post-model decision (JS reference implementation). The Python service computes the same thing. */
+function growthDecideJS(userMessage, decided) {
+  const signals = agentFramework.detectSignals(userMessage);
+  const ruleScore = agentFramework.calculateRuleScore({ signals });
+  const llmScore = Number.isFinite(Number(decided.leadScore))
+    ? Math.max(0, Math.min(100, Math.round(Number(decided.leadScore))))
+    : 40;
+  const score = Math.round(ruleScore * 0.35 + llmScore * 0.65);
+  const temperature = agentFramework.temperatureFromScore(score);
+  const scoreBand = agentFramework.scoreBandFromScore(score);
+
+  const captureLead =
+    Boolean(decided.captureLead) ||
+    agentFramework.shouldCaptureLead({
+      intent: decided.intent,
+      message: userMessage,
+      signals,
+      confidence: decided.intentConfidence,
+    }) ||
+    score >= 45;
+
+  const needsHandoff =
+    Boolean(decided.needsHandoff) ||
+    agentFramework.HANDOFF_INTENTS?.has?.(String(decided.intent || '')) ||
+    /\b(complaint|refund|lawyer|speak to (a )?human|talk to (a )?person)\b/i.test(userMessage);
+
+  return {
+    signals,
+    ruleScore,
+    leadScore: score,
+    leadTemperature: temperature,
+    scoreBand,
+    captureLead,
+    needsHandoff: Boolean(needsHandoff),
+    conversationState: needsHandoff ? 'HUMAN_REQUIRED' : 'AI_ACTIVE',
+  };
+}
+
+function growthDecide(userMessage, decided, workspaceId) {
+  return aiService.enabled()
+    ? aiService.post('/v1/leads/growth/decide', { message: userMessage, decided }, { workspaceId })
+    : growthDecideJS(userMessage, decided);
+}
 
 const responseSchema = {
   type: Type.OBJECT,
@@ -67,7 +112,9 @@ async function chat(vertex, { message, history = [], visitorName, channel = 'web
   const rawMessage = String(message || '').trim();
   if (!rawMessage) throw new Error('message is required');
 
-  const input = policyEngine.inputGuardrail(rawMessage);
+  const input = aiService.enabled()
+    ? await aiService.post('/v1/leads/guardrail/input', { message: rawMessage }, { workspaceId })
+    : policyEngine.inputGuardrail(rawMessage);
   const userMessage = input.sanitized;
   const knowledge = await prepareKnowledge(userMessage, {
     workspaceId,
@@ -114,29 +161,8 @@ Prospect: ${userMessage}
 Respond as ${brand.botName}. Maximize lead progress this turn.`;
 
   const decided = await vertex.generateJson(prompt, responseSchema, systemInstruction, { thinkingLevel: 'LOW' });
-  const signals = agentFramework.detectSignals(userMessage);
-  const ruleScore = agentFramework.calculateRuleScore({ signals });
-  const llmScore = Number.isFinite(Number(decided.leadScore))
-    ? Math.max(0, Math.min(100, Math.round(Number(decided.leadScore))))
-    : 40;
-  const score = Math.round(ruleScore * 0.35 + llmScore * 0.65);
-  const temperature = agentFramework.temperatureFromScore(score);
-  const scoreBand = agentFramework.scoreBandFromScore(score);
-
-  const captureLead =
-    Boolean(decided.captureLead) ||
-    agentFramework.shouldCaptureLead({
-      intent: decided.intent,
-      message: userMessage,
-      signals,
-      confidence: decided.intentConfidence,
-    }) ||
-    score >= 45;
-
-  const needsHandoff =
-    Boolean(decided.needsHandoff) ||
-    agentFramework.HANDOFF_INTENTS?.has?.(String(decided.intent || '')) ||
-    /\b(complaint|refund|lawyer|speak to (a )?human|talk to (a )?person)\b/i.test(userMessage);
+  const final = await growthDecide(userMessage, decided, workspaceId);
+  const { signals, leadScore: score, leadTemperature: temperature, scoreBand, captureLead, needsHandoff } = final;
 
   noteAgentDeferral(userMessage, {
     knowledge,
@@ -162,7 +188,7 @@ Respond as ${brand.botName}. Maximize lead progress this turn.`;
     needsHandoff: Boolean(needsHandoff),
     handoffReason: decided.handoffReason || '',
     handoffEmail: handoffEmail(),
-    conversationState: needsHandoff ? 'HUMAN_REQUIRED' : 'AI_ACTIVE',
+    conversationState: final.conversationState,
     agent: 'lead_growth',
     runId,
     scoringSignals: signals,
@@ -252,4 +278,5 @@ function mountRoutes(app, { vertex, requireAuth, aiLimiter } = {}) {
 module.exports = {
   chat,
   mountRoutes,
+  growthDecideJS, // reference implementation, exported for parity tests
 };

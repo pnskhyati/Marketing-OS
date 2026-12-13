@@ -10,6 +10,28 @@ const leadsCrm = require('./leadsCrm');
 const agentFramework = require('./agentFramework');
 const policyEngine = require('./policyEngine');
 const agentAudit = require('./agentAudit');
+const aiService = require('./aiService');
+
+/**
+ * Deterministic scoring / guardrail / policy decisions. When the Python AI service is configured
+ * (AI_SERVICE_URL) they are computed there; otherwise by the built-in JS policy engine. A service
+ * failure is propagated (never replaced by made-up values).
+ */
+const ai = {
+  inputGuardrail: (message, workspaceId) =>
+    aiService.enabled()
+      ? aiService.post('/v1/leads/guardrail/input', { message }, { workspaceId })
+      : policyEngine.inputGuardrail(message),
+  async score(message, history, previousScore, workspaceId) {
+    if (aiService.enabled()) return aiService.post('/v1/leads/score', { message, history, previousScore }, { workspaceId });
+    const signals = policyEngine.detectScoreSignals(message, history);
+    return { signals, scoring: policyEngine.computeExplainableScore({ signals, previousScore }) };
+  },
+  decide: (args, workspaceId) =>
+    aiService.enabled()
+      ? aiService.post('/v1/leads/decide', args, { workspaceId })
+      : policyEngine.decideInboundAction(args),
+};
 
 const ENV_HANDOFF_EMAIL =
   process.env.LEAD_HANDOFF_EMAIL || process.env.SUPPORT_EMAIL || 'specialists@tecavy.example';
@@ -120,7 +142,7 @@ async function chat(
   if (!rawMessage) throw new Error('message is required');
 
   // 1) INPUT GUARDRAIL (GRD-001 / GRD-003 / OUT-001)
-  const input = policyEngine.inputGuardrail(rawMessage);
+  const input = await ai.inputGuardrail(rawMessage, workspaceId);
   const userMessage = input.sanitized;
 
   // 2) CONTEXT / RAG
@@ -177,12 +199,15 @@ Latest message: """${userMessage}"""
 
 Return JSON proposal only. Policy will authorize.`;
 
+  // Rule-based signals + explainable score (computed once; used by the model-failure path and the result).
+  let scoreInfoCache = null;
+  const scoreInfo = async () => (scoreInfoCache ||= await ai.score(userMessage, history, previousScore, workspaceId));
+
   let parsed;
   try {
     parsed = await vertex.generateJson(prompt, responseSchema, systemInstruction, { thinkingLevel: 'LOW' });
   } catch (err) {
-    const signals = policyEngine.detectScoreSignals(userMessage, history);
-    const scoring = policyEngine.computeExplainableScore({ signals, previousScore });
+    const { scoring } = await scoreInfo();
     const email = fallbackEmail({
       transcript,
       reason: 'Model fallback',
@@ -210,14 +235,17 @@ Return JSON proposal only. Policy will authorize.`;
   }
 
   // 4) PLAN VALIDATOR + POLICY ENGINE + OUTPUT GUARDRAIL
-  const decided = policyEngine.decideInboundAction({
-    parsed,
-    message: userMessage,
-    history,
-    previousScore,
-    retrievedCount: knowledge.retrievedCount,
-    optOut: input.optOut,
-  });
+  const decided = await ai.decide(
+    {
+      parsed,
+      message: userMessage,
+      history,
+      previousScore,
+      retrievedCount: knowledge.retrievedCount,
+      optOut: input.optOut,
+    },
+    workspaceId
+  );
 
   noteAgentDeferral(userMessage, {
     knowledge,
@@ -311,7 +339,7 @@ Return JSON proposal only. Policy will authorize.`;
     grounded: retrieval.grounded,
     knowledgeConflict: retrieval.conflict,
     retrievalConfidence: retrieval.confidence,
-    scoringSignals: policyEngine.detectScoreSignals(userMessage, history),
+    scoringSignals: (await scoreInfo()).signals,
   };
 }
 

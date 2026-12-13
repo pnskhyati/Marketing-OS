@@ -129,10 +129,12 @@ const lead = (id, over = {}) => ({ id, author: id, platform: 'Facebook', channel
 
   await test('a dismissed action stays away for a week', async () => {
     const [p] = await actions.recommend({ leads: [lead('hotC', { temperature: 'hot', score: 70 })], profile: {} });
-    const a = actions.add(p, WS, NOW);
+    // dismiss() stamps the real clock, so measure the week from the real clock too.
+    const t0 = Date.now();
+    const a = actions.add(p, WS, t0);
     actions.dismiss(a.id, WS);
-    assert.strictEqual(actions.add(p, WS, NOW + DAY), null);
-    assert.ok(actions.add(p, WS, NOW + 8 * DAY));
+    assert.strictEqual(actions.add(p, WS, t0 + DAY), null);
+    assert.ok(actions.add(p, WS, t0 + 8 * DAY));
   });
 
   await test('competitor watch refuses private addresses', async () => {
