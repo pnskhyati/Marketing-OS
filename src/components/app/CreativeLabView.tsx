@@ -25,11 +25,21 @@ export type CreativeLiveGenerateFn = (input: {
   formsState: StructuredFormsState;
 }) => Promise<GeneratedVariation[]>;
 
+/** Assets carry a server timestamp (ISO); show it as a readable date. Older text values pass through. */
+function formatAssetDate(value: string): string {
+  const t = Date.parse(value);
+  return Number.isNaN(t) ? value : new Date(t).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
 interface CreativeLabViewProps {
   activeSubCategory: SubCategory;
   assets: GeneratedAsset[];
   onNavigateSub: (sub: SubCategory) => void;
   onGenerateSuccess: (newAsset: GeneratedAsset) => void;
+  /** Rename / retag a saved asset. Resolves true only after the server saved it. */
+  onUpdateAsset?: (asset: GeneratedAsset) => Promise<boolean>;
+  /** Delete a saved asset. Resolves true only after the server removed it. */
+  onDeleteAsset?: (id: string) => Promise<boolean>;
   liveGenerate?: CreativeLiveGenerateFn;
   liveRenderImage?: (prompt: string) => Promise<string>;
   initialBrandContext?: BrandContext;
@@ -40,10 +50,16 @@ export default function CreativeLabView({
   assets,
   onNavigateSub,
   onGenerateSuccess,
+  onUpdateAsset,
+  onDeleteAsset,
   liveGenerate,
   liveRenderImage,
   initialBrandContext,
 }: CreativeLabViewProps) {
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [busyAssetId, setBusyAssetId] = useState<string | null>(null);
+
   const { theme } = useTheme();
   const isLight = theme === 'light';
 
@@ -1149,6 +1165,7 @@ Audio: Solo cello harmonics and tactile room tone
         id: `asset-${Date.now()}`,
         title: title,
         type: cat,
+        createdAt: new Date().toISOString(),
         platform: cat === 'Social Post'
           ? formsState.socialForm.platform
           : (cat === 'Ad Script' || cat === 'Product Demo' || cat === 'Brand Film')
@@ -1157,7 +1174,6 @@ Audio: Solo cello harmonics and tactile room tone
               ? 'Studio 3D & Visual'
               : 'Atelier Studio',
         preview: generated[0].content.slice(0, 140) + '...',
-        createdAt: 'Just now',
         tags: [cat.split(' ')[0], brandContext.productName.split(' ')[0], 'Studio'],
         imageUrl: generated[0].imageUrl
       };
@@ -1577,7 +1593,7 @@ Audio: Solo cello harmonics and tactile room tone
                           isLight ? 'text-[#3E6A5E]' : 'text-[#A9BFA5]/60'
                         }`}
                       >
-                        {asset.createdAt}
+                        {formatAssetDate(asset.createdAt)}
                       </span>
                     </div>
 
@@ -1586,7 +1602,26 @@ Audio: Solo cello harmonics and tactile room tone
                         isLight ? 'text-[#122420]' : 'text-[#E8E9D8]'
                       }`}
                     >
-                      {asset.title}
+                      {renamingId === asset.id ? (
+                        <input
+                          autoFocus
+                          value={renameDraft}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onKeyDown={async (e) => {
+                            if (e.key === 'Escape') setRenamingId(null);
+                            if (e.key === 'Enter' && renameDraft.trim() && onUpdateAsset) {
+                              setBusyAssetId(asset.id);
+                              const ok = await onUpdateAsset({ ...asset, title: renameDraft.trim() });
+                              setBusyAssetId(null);
+                              if (ok) setRenamingId(null);
+                            }
+                          }}
+                          aria-label="Asset title"
+                          className="w-full border border-[rgba(169,191,165,0.4)] bg-transparent px-2 py-1 text-base"
+                        />
+                      ) : (
+                        asset.title
+                      )}
                     </h4>
 
                     {asset.imageUrl && !asset.imageUrl.startsWith('/src/') && (
@@ -1634,6 +1669,35 @@ Audio: Solo cello harmonics and tactile room tone
                       ))}
                     </div>
 
+                    <div className="flex items-center gap-3">
+                      {onUpdateAsset && (
+                        <button
+                          type="button"
+                          disabled={busyAssetId === asset.id}
+                          onClick={() => {
+                            setRenamingId(asset.id);
+                            setRenameDraft(asset.title);
+                          }}
+                          className="text-xs uppercase tracking-widest text-[#A9BFA5] hover:text-[#E8E9D8] cursor-pointer disabled:opacity-50"
+                        >
+                          Rename
+                        </button>
+                      )}
+                      {onDeleteAsset && (
+                        <button
+                          type="button"
+                          disabled={busyAssetId === asset.id}
+                          onClick={async () => {
+                            if (!window.confirm(`Delete "${asset.title}" from your content library? This cannot be undone.`)) return;
+                            setBusyAssetId(asset.id);
+                            await onDeleteAsset(asset.id);
+                            setBusyAssetId(null);
+                          }}
+                          className="text-xs uppercase tracking-widest text-rose-400 hover:text-rose-300 cursor-pointer disabled:opacity-50"
+                        >
+                          {busyAssetId === asset.id ? '…' : 'Delete'}
+                        </button>
+                      )}
                     <button
                       type="button"
                       onClick={() => handleCopyAsset(asset.preview, asset.id)}
@@ -1661,6 +1725,7 @@ Audio: Solo cello harmonics and tactile room tone
                         </>
                       )}
                     </button>
+                    </div>
                   </div>
                 </div>
               ))}

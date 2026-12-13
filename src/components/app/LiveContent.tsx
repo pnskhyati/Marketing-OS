@@ -24,20 +24,10 @@ import { generatePostsText } from '../../legacy/linkedin/geminiService';
 import { getCompanyProfile } from '../../legacy/services/companyService';
 import { getInstagramStatus } from '../../legacy/services/instagramService';
 import { getFacebookStatus } from '../../legacy/services/facebookService';
+import { contentAssetsApi, scheduledPostsApi } from '../../legacy/services/workspaceRecordsService';
 
-const ASSETS_KEY = 'nexora-content-assets';
-const SCHEDULE_KEY = 'nexora-scheduled-posts';
-
-function loadJson<T>(key: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as T;
-    return parsed ?? fallback;
-  } catch {
-    return fallback;
-  }
-}
+/** Inline images above this size are kept out of the saved record (the request would be rejected). */
+const MAX_PERSISTED_IMAGE_CHARS = 1_400_000;
 
 interface LiveContentProps {
   activeSubCategory: SubCategory;
@@ -78,26 +68,54 @@ export default function LiveContent({
   onOpenLinkedInStudio,
   onOpenConnections,
 }: LiveContentProps) {
-  const [assets, setAssets] = useState<GeneratedAsset[]>(() => loadJson(ASSETS_KEY, []));
-  const [scheduledPosts, setScheduledPosts] = useState<ScheduledPost[]>(() => loadJson(SCHEDULE_KEY, []));
+  // Content lives on the server for this workspace. Nothing is kept in browser storage.
+  const [assets, setAssets] = useState<GeneratedAsset[]>([]);
+  const [scheduledPosts, setScheduledPosts] = useState<ScheduledPost[]>([]);
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [loadError, setLoadError] = useState('');
   const [brandContext, setBrandContext] = useState<BrandContext | undefined>();
   const [accounts, setAccounts] = useState<SocialAccount[]>([]);
 
-  useEffect(() => {
+  const loadContent = useCallback(async () => {
+    setLoadState('loading');
     try {
-      localStorage.setItem(ASSETS_KEY, JSON.stringify(assets.slice(0, 100)));
-    } catch {
-      /* ignore quota */
+      const [a, p] = await Promise.all([contentAssetsApi.list(), scheduledPostsApi.list()]);
+      setAssets(a);
+      setScheduledPosts(p);
+      setLoadState('ready');
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not load your content');
+      setLoadState('error');
     }
-  }, [assets]);
+  }, []);
 
   useEffect(() => {
+    void loadContent();
+  }, [loadContent]);
+
+  /** Run a server call; tell the user if it failed and report whether it worked. Never throws. */
+  const tryPersist = async <T,>(failTitle: string, call: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false }> => {
     try {
-      localStorage.setItem(SCHEDULE_KEY, JSON.stringify(scheduledPosts.slice(0, 100)));
-    } catch {
-      /* ignore quota */
+      return { ok: true, value: await call() };
+    } catch (err) {
+      onNotify?.(failTitle, err instanceof Error ? err.message : 'The server did not save the change.');
+      return { ok: false };
     }
-  }, [scheduledPosts]);
+  };
+
+  const saveAsset = async (asset: GeneratedAsset) => {
+    const imageTooBig = Boolean(asset.imageUrl && asset.imageUrl.length > MAX_PERSISTED_IMAGE_CHARS);
+    const payload: GeneratedAsset = imageTooBig ? { ...asset, imageUrl: undefined } : asset;
+    const result = await tryPersist('Asset not saved', () => contentAssetsApi.create(payload));
+    if (!result.ok) return;
+    setAssets((prev) => [result.value, ...prev]);
+    onNotify?.(
+      'Asset saved',
+      imageTooBig
+        ? `"${result.value.title}" saved to your content library. The image was too large to store, so only the text was kept.`
+        : `"${result.value.title}" added to your content library.`
+    );
+  };
 
   useEffect(() => {
     void getCompanyProfile()
@@ -431,6 +449,20 @@ export default function LiveContent({
     activeSubCategory === 'content-library' ||
     activeSubCategory === 'generated-assets';
 
+  if (loadState === 'loading') {
+    return <div className="py-16 text-center text-sm text-[#A9BFA5]" role="status">Loading your content…</div>;
+  }
+  if (loadState === 'error') {
+    return (
+      <div className="py-16 text-center space-y-3" role="alert">
+        <p className="text-sm text-rose-400">Could not load your content: {loadError}</p>
+        <button type="button" onClick={() => void loadContent()} className="border border-[rgba(169,191,165,0.3)] px-4 py-2 text-xs font-mono uppercase tracking-wider text-[#E8E9D8] cursor-pointer">
+          Try again
+        </button>
+      </div>
+    );
+  }
+
   if (isSchedule) {
     return (
       <SocialHubView
@@ -442,12 +474,25 @@ export default function LiveContent({
         accounts={accounts}
         scheduledPosts={scheduledPosts}
         onNavigateSub={onNavigateSub}
-        onSchedulePostSuccess={() => onNotify?.('Broadcast Queued', 'Post added to your schedule queue.')}
-        onAddScheduledPost={(post) => setScheduledPosts((prev) => [post, ...prev])}
-        onDeleteScheduledPost={(id) => setScheduledPosts((prev) => prev.filter((p) => p.id !== id))}
-        onUpdateScheduledPost={(updated) =>
-          setScheduledPosts((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
-        }
+        onSchedulePostSuccess={() => onNotify?.('Post saved', 'Saved to your schedule queue. Nothing was published.')}
+        onAddScheduledPost={async (post) => {
+          const r = await tryPersist('Post not saved', () => scheduledPostsApi.create(post));
+          if (r.ok) setScheduledPosts((prev) => [r.value, ...prev]);
+          return r.ok;
+        }}
+        onDeleteScheduledPost={async (id) => {
+          const r = await tryPersist('Post not deleted', () => scheduledPostsApi.remove(id));
+          if (r.ok) {
+            setScheduledPosts((prev) => prev.filter((p) => p.id !== id));
+            onNotify?.('Post removed', 'The post was removed from your queue.');
+          }
+          return r.ok;
+        }}
+        onUpdateScheduledPost={async (updated) => {
+          const r = await tryPersist('Post not updated', () => scheduledPostsApi.update(updated));
+          if (r.ok) setScheduledPosts((prev) => prev.map((p) => (p.id === r.value.id ? r.value : p)));
+          return r.ok;
+        }}
         isFirstRun={scheduledPosts.length === 0 && accounts.every((a) => a.status !== 'Connected')}
         liveGenerateDraft={liveGenerateDraft}
         onOpenLinkedInStudio={onOpenLinkedInStudio}
@@ -461,9 +506,22 @@ export default function LiveContent({
       activeSubCategory={isLibrary ? 'generated-assets' : 'create'}
       assets={assets}
       onNavigateSub={onNavigateSub}
-      onGenerateSuccess={(asset) => {
-        setAssets((prev) => [asset, ...prev]);
-        onNotify?.('Asset saved', `"${asset.title}" added to your content library.`);
+      onGenerateSuccess={(asset) => void saveAsset(asset)}
+      onUpdateAsset={async (asset) => {
+        const r = await tryPersist('Asset not updated', () => contentAssetsApi.update(asset));
+        if (r.ok) {
+          setAssets((prev) => prev.map((a) => (a.id === r.value.id ? r.value : a)));
+          onNotify?.('Asset updated', `"${r.value.title}" saved.`);
+        }
+        return r.ok;
+      }}
+      onDeleteAsset={async (id) => {
+        const r = await tryPersist('Asset not deleted', () => contentAssetsApi.remove(id));
+        if (r.ok) {
+          setAssets((prev) => prev.filter((a) => a.id !== id));
+          onNotify?.('Asset deleted', 'The asset was removed from your content library.');
+        }
+        return r.ok;
       }}
       liveGenerate={liveGenerate}
       liveRenderImage={generateImage}

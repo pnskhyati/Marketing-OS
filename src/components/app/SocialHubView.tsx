@@ -40,9 +40,10 @@ interface SocialHubViewProps {
   scheduledPosts?: ScheduledPost[];
   onNavigateSub: (sub: SubCategory) => void;
   onSchedulePostSuccess: () => void;
-  onAddScheduledPost?: (post: ScheduledPost) => void;
-  onDeleteScheduledPost?: (id: string) => void;
-  onUpdateScheduledPost?: (post: ScheduledPost) => void;
+  /** Each handler resolves true only after the server stored the change (the parent reports failures itself). */
+  onAddScheduledPost?: (post: ScheduledPost) => Promise<boolean>;
+  onDeleteScheduledPost?: (id: string) => Promise<boolean>;
+  onUpdateScheduledPost?: (post: ScheduledPost) => Promise<boolean>;
   isFirstRun?: boolean;
   liveGenerateDraft?: (prompt: string, platforms: string[]) => Promise<string>;
   onOpenLinkedInStudio?: () => void;
@@ -132,7 +133,10 @@ export default function SocialHubView({
   const [isDraftGenerating, setIsDraftGenerating] = useState(false);
   const [draftError, setDraftError] = useState<string | null>(null);
   const [scheduledDate, setScheduledDate] = useState('Tomorrow, 9:00 AM');
+  // True while the AI-drafted post is being saved to the queue.
   const [isScheduled, setIsScheduled] = useState(false);
+  const [isSavingManual, setIsSavingManual] = useState(false);
+  const [editingPostId, setEditingPostId] = useState<string | null>(null);
   const [aiAttachments, setAiAttachments] = useState<MediaAttachment[]>([]);
 
   // Manual Scheduling state (Dual View: Queue vs Composer to avoid clumsy endless scroll)
@@ -196,8 +200,9 @@ export default function SocialHubView({
   };
 
   // Add post to scheduled queue
-  const handleCreateScheduledPost = (e: React.FormEvent) => {
+  const handleCreateScheduledPost = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingManual) return;
     if (manualPlatforms.length === 0) {
       setFormError('Please choose at least one platform to upload to.');
       return;
@@ -212,8 +217,8 @@ export default function SocialHubView({
       ? (manualDate && manualTime ? `${manualDate} at ${manualTime}` : 'Custom release slot')
       : manualTimingPreset;
 
-    const newPost: ScheduledPost = {
-      id: `post-${Date.now()}`,
+    const draft: ScheduledPost = {
+      id: editingPostId || `post-${Date.now()}`,
       title: manualTitle.trim() || (manualContent.slice(0, 48) + '...'),
       content: manualContent.trim(),
       platforms: [...manualPlatforms],
@@ -222,14 +227,21 @@ export default function SocialHubView({
       tags: manualTags.split(' ').filter(t => t.trim().length > 0),
       mediaCount: manualAttachments.length,
       mediaAttachments: [...manualAttachments],
-      author: 'Elena Rostova',
-      createdAt: 'Just now'
     };
 
-    if (onAddScheduledPost) {
-      onAddScheduledPost(newPost);
+    if (onAddScheduledPost || (editingPostId && onUpdateScheduledPost)) {
+      // Only report success once the server stored it; otherwise keep the form as it is.
+      setIsSavingManual(true);
+      const ok = editingPostId && onUpdateScheduledPost
+        ? await onUpdateScheduledPost(draft)
+        : await onAddScheduledPost!(draft);
+      setIsSavingManual(false);
+      if (!ok) {
+        setFormError('The post was not saved. Check the notification for the reason and try again.');
+        return;
+      }
     } else {
-      setLocalQueue(prev => [newPost, ...prev]);
+      setLocalQueue(prev => [draft, ...prev.filter(p => p.id !== draft.id)]);
     }
 
     setFormSuccess(true);
@@ -239,6 +251,7 @@ export default function SocialHubView({
     setManualTitle('');
     setManualContent('');
     setManualAttachments([]);
+    setEditingPostId(null);
     setQueuePage(1);
     setSchedulingView('queue');
     onSchedulePostSuccess();
@@ -246,6 +259,7 @@ export default function SocialHubView({
 
   // Populate composer from existing queued item
   const handleLoadPostIntoComposer = (post: ScheduledPost) => {
+    setEditingPostId(post.id);
     setManualTitle(post.title || '');
     setManualContent(post.content || '');
     if (post.platforms && post.platforms.length > 0) {
@@ -260,23 +274,14 @@ export default function SocialHubView({
     setSchedulingView('composer');
   };
 
-  // Remove post
-  const handleDeletePost = (id: string) => {
+  // Remove post (the queue only changes once the server confirmed the deletion)
+  const handleDeletePost = async (id: string) => {
     if (onDeleteScheduledPost) {
-      onDeleteScheduledPost(id);
+      await onDeleteScheduledPost(id);
     } else {
       setLocalQueue(prev => prev.filter(p => p.id !== id));
     }
-  };
-
-  // Dispatch post now
-  const handleDispatchNow = (post: ScheduledPost) => {
-    const updated: ScheduledPost = { ...post, status: 'Dispatched' };
-    if (onUpdateScheduledPost) {
-      onUpdateScheduledPost(updated);
-    } else {
-      setLocalQueue(prev => prev.map(p => p.id === post.id ? updated : p));
-    }
+    if (editingPostId === id) setEditingPostId(null);
   };
 
   const toggleExpandContent = (id: string) => {
@@ -345,34 +350,38 @@ export default function SocialHubView({
     setDraftError('Live AI is unavailable — sign in to Nexora and try again.');
   };
 
-  const handleConfirmSchedule = () => {
+  const handleConfirmSchedule = async () => {
+    if (isScheduled) return;
+    const newPost: ScheduledPost = {
+      id: `post-${Date.now()}`,
+      title: postPrompt.slice(0, 48) || 'AI-Formed Multi-Network Broadcast',
+      content: generatedDraft,
+      platforms: [...selectedPlatforms],
+      scheduledTime: scheduledDate,
+      status: 'Queued',
+      tags: ['#ai-guided', '#nexora'],
+      mediaCount: aiAttachments.length,
+      mediaAttachments: [...aiAttachments],
+    };
     setIsScheduled(true);
-    setTimeout(() => {
-      setIsScheduled(false);
-      const newPost: ScheduledPost = {
-        id: `post-${Date.now()}`,
-        title: postPrompt.slice(0, 48) || 'AI-Formed Multi-Network Broadcast',
-        content: generatedDraft,
-        platforms: [...selectedPlatforms],
-        scheduledTime: scheduledDate,
-        status: 'Queued',
-        tags: ['#ai-guided', '#nexora'],
-        mediaCount: aiAttachments.length,
-        mediaAttachments: [...aiAttachments],
-        author: 'Elena Rostova',
-        createdAt: 'Just now'
-      };
+    try {
       if (onAddScheduledPost) {
-        onAddScheduledPost(newPost);
+        if (!(await onAddScheduledPost(newPost))) {
+          setDraftError('The post was not saved. Check the notification for the reason and try again.');
+          return;
+        }
       } else {
         setLocalQueue(prev => [newPost, ...prev]);
       }
-      setPostPrompt('');
-      setGeneratedDraft('');
-      setAiAttachments([]);
-      onSchedulePostSuccess();
-      onNavigateSub('manual-scheduling');
-    }, 1200);
+    } finally {
+      setIsScheduled(false);
+    }
+    setDraftError(null);
+    setPostPrompt('');
+    setGeneratedDraft('');
+    setAiAttachments([]);
+    onSchedulePostSuccess();
+    onNavigateSub('manual-scheduling');
   };
 
   return (
@@ -673,18 +682,16 @@ export default function SocialHubView({
             {generatedDraft && (
               <button
                 type="button"
-                onClick={handleConfirmSchedule}
+                onClick={() => void handleConfirmSchedule()}
+                disabled={isScheduled}
                 className="w-full mt-6 bg-[#E8E9D8] text-[#071C1A] py-3 rounded-[2px] font-semibold uppercase tracking-widest text-xs hover:bg-white transition-colors cursor-pointer flex items-center justify-center space-x-2"
               >
                 {isScheduled ? (
-                  <>
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-950" />
-                    <span>Synchronized to Queue</span>
-                  </>
+                  <span>Saving to your queue…</span>
                 ) : (
                   <>
                     <CalendarIcon className="w-3.5 h-3.5" />
-                    <span>Confirm & Queue Broadcast</span>
+                    <span>Confirm & Save to Queue</span>
                   </>
                 )}
               </button>
@@ -747,7 +754,7 @@ export default function SocialHubView({
             <div className="p-3.5 bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 text-xs flex items-center justify-between rounded-[2px] animate-fadeIn font-mono">
               <div className="flex items-center space-x-2.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>Broadcast successfully scheduled and queued for multi-network dispatch!</span>
+                <span>Post saved to your queue. Saving does not publish it — nothing is sent to any network from here.</span>
               </div>
               <button
                 type="button"
@@ -865,7 +872,6 @@ export default function SocialHubView({
                       <option value="Approved">Approved</option>
                       <option value="Draft Review">Draft Review</option>
                       <option value="Scheduled">Scheduled</option>
-                      <option value="Dispatched">Dispatched</option>
                     </select>
                   </div>
                 </div>
@@ -964,26 +970,15 @@ export default function SocialHubView({
                                 <button
                                   type="button"
                                   onClick={() => handleLoadPostIntoComposer(item)}
-                                  title="Duplicate or Edit in Composer"
+                                  title="Edit in composer"
                                   className="p-1.5 text-[#A9BFA5]/70 hover:text-[#E8E9D8] hover:bg-[#061816] rounded-[2px] transition-colors cursor-pointer"
                                 >
                                   <Copy className="w-3.5 h-3.5" />
                                 </button>
 
-                                {item.status !== 'Dispatched' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDispatchNow(item)}
-                                    title="Dispatch immediately"
-                                    className="p-1.5 text-[#A9BFA5]/70 hover:text-emerald-300 hover:bg-[#061816] rounded-[2px] transition-colors cursor-pointer"
-                                  >
-                                    <Send className="w-3.5 h-3.5" />
-                                  </button>
-                                )}
-
                                 <button
                                   type="button"
-                                  onClick={() => handleDeletePost(item.id)}
+                                  onClick={() => void handleDeletePost(item.id)}
                                   title="Cancel & remove from queue"
                                   className="p-1.5 text-[#A9BFA5]/50 hover:text-red-400 hover:bg-red-950/20 rounded-[2px] transition-colors cursor-pointer"
                                 >
@@ -1348,11 +1343,17 @@ export default function SocialHubView({
                   <div className="space-y-2">
                     <button
                       type="submit"
-                      disabled={manualPlatforms.length === 0 || !manualContent.trim()}
+                      disabled={isSavingManual || manualPlatforms.length === 0 || !manualContent.trim()}
                       className="w-full bg-[#E8E9D8] text-[#071C1A] py-3 rounded-[2px] font-semibold uppercase tracking-widest text-xs hover:bg-white transition-colors cursor-pointer flex items-center justify-center space-x-2 disabled:opacity-40"
                     >
                       <CalendarIcon className="w-3.5 h-3.5" />
-                      <span>Queue Broadcast ({manualPlatforms.length} Channels)</span>
+                      <span>
+                        {isSavingManual
+                          ? 'Saving…'
+                          : editingPostId
+                            ? `Save changes (${manualPlatforms.length} Channels)`
+                            : `Save to Queue (${manualPlatforms.length} Channels)`}
+                      </span>
                     </button>
 
                     <div className="flex items-center justify-between text-xs font-mono pt-1">
@@ -1362,6 +1363,7 @@ export default function SocialHubView({
                           setManualTitle('');
                           setManualContent('');
                           setManualAttachments([]);
+                          setEditingPostId(null);
                           setFormError(null);
                         }}
                         className="text-[#A9BFA5]/60 hover:text-[#E8E9D8] cursor-pointer text-[11px]"
@@ -1371,7 +1373,10 @@ export default function SocialHubView({
 
                       <button
                         type="button"
-                        onClick={() => setSchedulingView('queue')}
+                        onClick={() => {
+                          setEditingPostId(null);
+                          setSchedulingView('queue');
+                        }}
                         className="text-[#A9BFA5] hover:text-[#E8E9D8] cursor-pointer text-[11px] underline"
                       >
                         Cancel & View Queue
@@ -1544,19 +1549,6 @@ export default function SocialHubView({
                 >
                   Close
                 </button>
-                {inspectingPost.status !== 'Dispatched' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleDispatchNow(inspectingPost);
-                      setInspectingPost(null);
-                    }}
-                    className="bg-[#E8E9D8] text-[#071C1A] px-5 py-2 rounded-[2px] font-semibold uppercase tracking-widest text-xs hover:bg-white transition-colors cursor-pointer flex items-center space-x-1.5"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    <span>Dispatch Now</span>
-                  </button>
-                )}
               </div>
             </div>
           </div>

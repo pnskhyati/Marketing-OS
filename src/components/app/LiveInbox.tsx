@@ -14,6 +14,9 @@ import {
   scanLeadLifecycle,
   triggerHandoff,
   updateLeadStatus,
+  bulkUpdateLeadStatus,
+  bulkDeleteLeads,
+  deleteLead,
 } from '../../legacy/services/leadStore';
 import type { FollowUpQueueItem, LifecyclePipelineSummary } from '../../legacy/types';
 import { approveAutoReply, dismissAutoReply, listAutoReplyItems, type AutoReplyItem } from '../../legacy/services/autoReplyService';
@@ -74,6 +77,23 @@ function mapTemp(temp?: LegacyLead['temperature']): ConversationItem['temperatur
   return 'COLD';
 }
 
+/** Server status -> pipeline stage shown in the Leads view. */
+const STAGE_BY_STATUS: Record<string, Lead['stage']> = {
+  new: 'New',
+  contacted: 'Contacted',
+  qualified: 'Qualified',
+  handed_off: 'Engaged',
+  closed: 'Won',
+};
+
+/** Pipeline stage chosen in the Leads view -> server status. */
+const STATUS_BY_STAGE: Record<string, LegacyLead['status']> = {
+  New: 'new',
+  Contacted: 'contacted',
+  Qualified: 'qualified',
+  Won: 'closed',
+};
+
 function mapUiLead(lead: LegacyLead): Lead {
   const name = lead.author?.trim() || lead.phone || 'Inbound lead';
   const ch = mapChannel(lead);
@@ -103,7 +123,7 @@ function mapUiLead(lead: LegacyLead): Lead {
     aiRecommendation: lead.nextBestAction || undefined,
     preferredChannel: lead.channel || lead.platform,
     date: relativeShort(lead.lastMessageAt || lead.createdAt),
-    stage: lead.status === 'qualified' ? 'Qualified' : lead.status === 'handed_off' ? 'Contacted' : 'New',
+    stage: STAGE_BY_STATUS[lead.status] || 'New',
   };
 }
 
@@ -338,7 +358,7 @@ export default function LiveInbox({
           await refresh();
           return;
         }
-        updateLeadStatus(leadId, 'closed');
+        await updateLeadStatus(leadId, 'closed');
         await refresh();
       },
       loadMessages: async (leadId) => {
@@ -368,6 +388,33 @@ export default function LiveInbox({
         }}
         onAddLeadModal={() => onNotify?.('New lead', 'Create leads from Channels or inbound messages.')}
         onNotify={onNotify}
+        onChangeLeadStage={async (ids, stage) => {
+          const status = STATUS_BY_STAGE[stage];
+          if (!status) throw new Error(`"${stage}" is not a stage you can set.`);
+          // These throw unless the server saved the change, so the success message below is only shown after a real save.
+          let result: { done: string[]; notFound: string[] };
+          if (ids.length === 1) {
+            await updateLeadStatus(ids[0], status);
+            result = { done: ids, notFound: [] };
+          } else {
+            result = await bulkUpdateLeadStatus(ids, status);
+          }
+          await refresh();
+          const skipped = result.notFound.length ? ` ${result.notFound.length} could not be found in this workspace.` : '';
+          onNotify?.('Stage updated', `${result.done.length} lead${result.done.length === 1 ? '' : 's'} moved to ${stage}.${skipped}`);
+        }}
+        onDeleteLeads={async (ids) => {
+          let result: { done: string[]; notFound: string[] };
+          if (ids.length === 1) {
+            await deleteLead(ids[0]);
+            result = { done: ids, notFound: [] };
+          } else {
+            result = await bulkDeleteLeads(ids);
+          }
+          await refresh();
+          const skipped = result.notFound.length ? ` ${result.notFound.length} could not be found in this workspace.` : '';
+          onNotify?.('Leads deleted', `${result.done.length} lead${result.done.length === 1 ? '' : 's'} permanently deleted.${skipped}`);
+        }}
         isFirstRun={uiLeads.length === 0}
         followUpQueue={followUpQueue}
         lifecycleSummary={lifecycleSummary}

@@ -166,12 +166,12 @@ function buildApp() {
 
   await test('editing text and time works; the day follows the owner time zone; bad input is refused', async () => {
     const p = posts.find((x) => x.platform === 'instagram');
-    const r = await call('PATCH', `/api/social/posts/${p.id}`, { body: { text: 'My own words', hashtags: ['#Yoga', 'Pune ', 'bad tag'], date: '2026-12-05', time: '07:45' } });
+    const r = await call('PATCH', `/api/social/posts/${p.id}`, { body: { text: 'My own words', hashtags: ['#Yoga', 'Pune ', 'bad tag'], date: '2030-12-05', time: '07:45' } });
     assert.strictEqual(r.status, 200);
     assert.strictEqual(r.json.data.text, 'My own words');
     assert.deepStrictEqual(r.json.data.hashtags, ['Yoga', 'Pune', 'badtag']);
-    assert.strictEqual(r.json.data.scheduledAt, '2026-12-05T02:15:00.000Z');
-    assert.strictEqual(r.json.data.dayKey, '2026-12-05');
+    assert.strictEqual(r.json.data.scheduledAt, '2030-12-05T02:15:00.000Z');
+    assert.strictEqual(r.json.data.dayKey, '2030-12-05');
     assert.strictEqual(r.json.data.source, 'edited');
     assert.strictEqual((await call('PATCH', `/api/social/posts/${p.id}`, { body: { date: '2026-13-45', time: '99:99' } })).status, 400);
     assert.strictEqual((await call('PATCH', `/api/social/posts/${p.id}`, { body: { hashtags: 'nope' } })).status, 400);

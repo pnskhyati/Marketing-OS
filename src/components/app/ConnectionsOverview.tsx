@@ -20,7 +20,7 @@ interface Props {
 }
 
 function buildRows(health: ConnectionsHealth | null, seo: SeoGeoIntegrationsStatus | null | undefined): Row[] {
-  const h = health || {};
+  const h: Partial<ConnectionsHealth> = health || {};
   return [
     {
       id: 'social',

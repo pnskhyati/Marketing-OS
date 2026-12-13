@@ -39,6 +39,10 @@ interface LeadsViewProps {
   onAddLeadModal: () => void;
   onUpdateLead?: (updated: Lead) => void;
   onNotify?: (title: string, desc: string) => void;
+  /** Persist a stage change for the given leads. Must reject if the server did not save it. */
+  onChangeLeadStage?: (ids: string[], stage: string) => Promise<void>;
+  /** Permanently delete the given leads. Must reject if the server did not delete them. */
+  onDeleteLeads?: (ids: string[]) => Promise<void>;
   isFirstRun?: boolean;
   followUpQueue?: FollowUpQueueItem[];
   lifecycleSummary?: LifecyclePipelineSummary | null;
@@ -55,6 +59,8 @@ export default function LeadsView({
   onAddLeadModal,
   onUpdateLead,
   onNotify,
+  onChangeLeadStage,
+  onDeleteLeads,
   isFirstRun = false,
   followUpQueue = [],
   lifecycleSummary = null,
@@ -223,25 +229,58 @@ export default function LeadsView({
     );
   };
 
-  // Bulk actions
-  const handleBulkChangeStage = (newStage: string) => {
-    if (onNotify) onNotify('Bulk Action', `Updated stage to ${newStage} for ${selectedIds.length} leads.`);
-    setSelectedIds([]);
+  // Stages a person can set. They map 1:1 to the server's lead statuses.
+  const SETTABLE_STAGES = ['New', 'Contacted', 'Qualified', 'Won'] as const;
+  const [isMutating, setIsMutating] = useState(false);
+  const [bulkStage, setBulkStage] = useState<string>('Qualified');
+
+  // The parent confirms success only after the server answered; on failure we keep the selection and say what went wrong.
+  const runMutation = async (label: string, action: () => Promise<void>): Promise<boolean> => {
+    if (isMutating) return false;
+    setIsMutating(true);
+    try {
+      await action();
+      return true;
+    } catch (err) {
+      onNotify?.(`${label} failed`, err instanceof Error ? err.message : 'The server did not accept the change.');
+      return false;
+    } finally {
+      setIsMutating(false);
+    }
   };
 
-  const handleBulkDelete = () => {
-    if (onNotify) onNotify('Leads Deleted', `Removed ${selectedIds.length} selected leads.`);
-    setSelectedIds([]);
+  const handleBulkChangeStage = async () => {
+    if (!onChangeLeadStage || !selectedIds.length) return;
+    if (await runMutation('Stage update', () => onChangeLeadStage(selectedIds, bulkStage))) setSelectedIds([]);
   };
 
-  // Board stages (All 5 active stages visible with clean horizontal scroll)
-  const boardStages = [
-    { id: 'New', label: 'New', count: 24, value: '₹2.1L' },
-    { id: 'Engaged', label: 'Engaged', count: 18, value: '₹3.4L' },
-    { id: 'Qualified', label: 'Qualified', count: 11, value: '₹4.8L' },
-    { id: 'Contacted', label: 'Contacted', count: 8, value: '₹3.0L' },
-    { id: 'Proposal', label: 'Proposal', count: 5, value: '₹2.6L' }
-  ];
+  const handleBulkDelete = async () => {
+    if (!onDeleteLeads || !selectedIds.length) return;
+    const n = selectedIds.length;
+    if (!window.confirm(`Permanently delete ${n} lead${n > 1 ? 's' : ''} and their conversations? This cannot be undone.`)) return;
+    if (await runMutation('Delete', () => onDeleteLeads(selectedIds))) setSelectedIds([]);
+  };
+
+  const handleRowStage = async (lead: Lead, stage: string) => {
+    if (!onChangeLeadStage) return;
+    await runMutation('Stage update', () => onChangeLeadStage([lead.id], stage));
+  };
+
+  const handleRowDelete = async (lead: Lead) => {
+    if (!onDeleteLeads) return;
+    if (!window.confirm(`Permanently delete "${lead.name}" and the conversation? This cannot be undone.`)) return;
+    if (await runMutation('Delete', () => onDeleteLeads([lead.id]))) {
+      setSelectedIds((prev) => prev.filter((id) => id !== lead.id));
+    }
+  };
+
+  // Board columns are built from the workspace's real leads — no placeholder counts.
+  const boardStages = ['New', 'Engaged', 'Qualified', 'Contacted', 'Proposal'].map((id) => ({
+    id,
+    label: id,
+    count: leads.filter((l) => (l.stage || l.status) === id).length,
+  }));
+  const wonCount = leads.filter((l) => (l.stage || l.status) === 'Won').length;
 
   // Lead score badge helper matching Inbox & Overview
   const getScoreBadge = (score: number) => {
@@ -693,33 +732,42 @@ export default function LeadsView({
               </div>
 
               <div className="flex items-center space-x-2">
-                <button
-                  type="button"
-                  onClick={() => handleBulkChangeStage('Qualified')}
-                  className="px-3.5 py-1.5 bg-teal-600 hover:bg-teal-500 text-white-fixed font-semibold rounded-lg shadow-xs transition-colors cursor-pointer"
-                  style={{ color: '#FFFFFF' }}
-                >
-                  Change stage
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (onNotify) onNotify('Follow-up Queued', `Created follow-up tasks for ${selectedIds.length} leads.`);
-                    setSelectedIds([]);
-                  }}
-                  className="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-white-fixed border border-slate-600 hover:border-slate-500 rounded-lg font-medium transition-colors cursor-pointer"
-                  style={{ color: '#FFFFFF' }}
-                >
-                  Add follow-up
-                </button>
-                <button
-                  type="button"
-                  onClick={handleBulkDelete}
-                  className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-500 text-white-fixed font-semibold rounded-lg shadow-xs transition-colors cursor-pointer"
-                  style={{ color: '#FFFFFF' }}
-                >
-                  Delete
-                </button>
+                {onChangeLeadStage && (
+                  <>
+                    <select
+                      value={bulkStage}
+                      onChange={(e) => setBulkStage(e.target.value)}
+                      disabled={isMutating}
+                      aria-label="Stage to apply"
+                      className="px-2 py-1.5 rounded-lg bg-slate-800 border border-slate-600 text-xs font-medium cursor-pointer"
+                      style={{ color: '#FFFFFF' }}
+                    >
+                      {SETTABLE_STAGES.map((st) => (
+                        <option key={st} value={st}>{st}</option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => void handleBulkChangeStage()}
+                      disabled={isMutating}
+                      className="px-3.5 py-1.5 bg-teal-600 hover:bg-teal-500 text-white-fixed font-semibold rounded-lg shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                      style={{ color: '#FFFFFF' }}
+                    >
+                      {isMutating ? 'Saving…' : 'Change stage'}
+                    </button>
+                  </>
+                )}
+                {onDeleteLeads && (
+                  <button
+                    type="button"
+                    onClick={() => void handleBulkDelete()}
+                    disabled={isMutating}
+                    className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-500 text-white-fixed font-semibold rounded-lg shadow-xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                    style={{ color: '#FFFFFF' }}
+                  >
+                    Delete
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setSelectedIds([])}
@@ -810,10 +858,24 @@ export default function LeadsView({
                           </div>
 
                           {/* Stage */}
-                          <div className="col-span-2">
-                            <span className={`text-[11px] px-2 py-0.5 rounded-md uppercase tracking-wide font-medium ${getLeadStageVisual(lead.stage || lead.status).badgeClass}`}>
-                              {lead.stage || lead.status}
-                            </span>
+                          <div className="col-span-2" onClick={(e) => e.stopPropagation()}>
+                            {onChangeLeadStage && (SETTABLE_STAGES as readonly string[]).includes(String(lead.stage || lead.status)) ? (
+                              <select
+                                value={String(lead.stage || lead.status)}
+                                onChange={(e) => void handleRowStage(lead, e.target.value)}
+                                disabled={isMutating}
+                                aria-label={`Stage for ${lead.name}`}
+                                className={`text-[11px] px-2 py-0.5 rounded-md uppercase tracking-wide font-medium cursor-pointer disabled:opacity-60 ${getLeadStageVisual(lead.stage || lead.status).badgeClass}`}
+                              >
+                                {SETTABLE_STAGES.map((st) => (
+                                  <option key={st} value={st}>{st}</option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span className={`text-[11px] px-2 py-0.5 rounded-md uppercase tracking-wide font-medium ${getLeadStageVisual(lead.stage || lead.status).badgeClass}`}>
+                                {lead.stage || lead.status}
+                              </span>
+                            )}
                           </div>
 
                           {/* Temp & Score */}
@@ -871,6 +933,19 @@ export default function LeadsView({
                             >
                               Open lead →
                             </button>
+                            {onDeleteLeads && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleRowDelete(lead);
+                                }}
+                                disabled={isMutating}
+                                className="ml-2 text-xs text-rose-600 hover:text-rose-700 dark:text-rose-400 font-semibold hover:underline cursor-pointer disabled:opacity-50"
+                              >
+                                Delete
+                              </button>
+                            )}
                           </div>
                         </div>
                       );
@@ -953,16 +1028,11 @@ export default function LeadsView({
                           {st.count}
                         </span>
                       </div>
-                      <span className={`text-xs font-semibold ${
-                        isLight ? 'text-slate-500' : 'text-[#A9BFA5]/70'
-                      }`}>
-                        {st.value}
-                      </span>
                     </div>
 
                     {/* Stage Cards */}
                     <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
-                      {(stageLeads.length > 0 ? stageLeads : leads.slice(0, 2)).map(l => {
+                      {stageLeads.map(l => {
                         const scoreBadge = getScoreBadge(l.score);
 
                         return (
@@ -1026,9 +1096,8 @@ export default function LeadsView({
               >
                 <div className="w-2 h-2 rounded-full bg-emerald-500" />
                 <span className="text-xs uppercase font-bold text-emerald-600 dark:text-emerald-400 block tracking-wider [writing-mode:vertical-rl] rotate-180">
-                  Won (4) ▸
+                  Won ({wonCount}) ▸
                 </span>
-                <span className="text-[10px] text-slate-400">₹4.8L</span>
               </div>
 
               {/* Collapsed LOST column */}
@@ -1045,9 +1114,8 @@ export default function LeadsView({
                 <span className={`text-xs uppercase font-bold block tracking-wider [writing-mode:vertical-rl] rotate-180 ${
                   isLight ? 'text-slate-500' : 'text-[#A9BFA5]/60'
                 }`}>
-                  Lost (9) ▸
+                  Lost (0) ▸
                 </span>
-                <span className="text-[10px] text-slate-400">₹3.2L</span>
               </div>
             </div>
           )}

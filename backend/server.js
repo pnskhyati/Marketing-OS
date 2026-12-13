@@ -594,6 +594,9 @@ app.post('/api/ai/linkedin/image', requireApp, aiLimiter, wrapAi(async (req) => 
 const leadsCrm = require('./leadsCrm');
 leadsCrm.mountRoutes(app, { requireAuth: requireApp });
 
+// Campaigns, content assets and scheduled posts — stored per workspace, never in the browser
+require('./workspaceRecords').mountRoutes(app, { requireAuth: requireApp });
+
 // --- Company knowledge / brand voice (Admin Console) ---
 const companyKnowledge = require('./companyKnowledge');
 companyKnowledge.mountRoutes(app, { requireAuth: requireApp, vertex });

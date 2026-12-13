@@ -9,52 +9,39 @@ import type {
   SocialResponse,
 } from '../types';
 
-const STORAGE_KEY = 'nexora-leads';
-const SEED_FLAG = 'nexora-leads-seeded';
 const API = '/api/leads';
 
+/**
+ * In-memory copy of the signed-in workspace's leads (the server is the source of truth).
+ * Deliberately NOT persisted to browser storage: business data must never outlive the session
+ * or be readable by whoever signs in next on the same browser.
+ */
+let cache: Lead[] = [];
+
 function readRaw(): Lead[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+  return cache;
 }
 
 function writeRaw(leads: Lead[]) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(leads.slice(0, 100)));
+  cache = leads;
   window.dispatchEvent(new CustomEvent('nexora-leads-updated'));
 }
 
-/** Strip legacy demo/sample leads — workspace starts empty. */
-function clearLegacySeedData() {
-  if (typeof window === 'undefined') return;
-  try {
-    const existing = readRaw();
-    const cleaned = existing.filter((l) => !String(l.id || '').startsWith('seed-'));
-    if (cleaned.length !== existing.length) {
-      writeRaw(cleaned);
-    }
-    localStorage.setItem(SEED_FLAG, '1');
-  } catch {
-    /* ignore */
-  }
+/** Forget everything held in memory (call on sign-out). */
+export function clearLeadCache() {
+  cache = [];
 }
 
 function notify() {
   window.dispatchEvent(new CustomEvent('nexora-leads-updated'));
 }
 
-/** Sync from API into localStorage cache; falls back to cache if API down. */
+/** Load the workspace's leads from the server into the in-memory cache; falls back to that cache if the API is down. */
 export async function fetchLeads(params?: {
   temperature?: string;
   status?: string;
   channel?: string;
 }): Promise<Lead[]> {
-  clearLegacySeedData();
   try {
     const q = new URLSearchParams();
     if (params?.temperature) q.set('temperature', params.temperature);
@@ -80,7 +67,6 @@ export async function fetchLeads(params?: {
 }
 
 export function getLeads(): Lead[] {
-  clearLegacySeedData();
   return readRaw().sort(
     (a, b) =>
       new Date(b.lastMessageAt || b.createdAt).getTime() -
@@ -151,28 +137,19 @@ export async function replyToLead(
 export async function releaseLeadToAi(
   id: string
 ): Promise<Lead | null> {
-  try {
-    const res = await fetch(`${API}/${encodeURIComponent(id)}/release`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({}),
-    });
-    const json = await res.json();
-    if (res.ok && json.data?.lead) {
-      const next = readRaw().map((l) => (l.id === id ? { ...l, ...json.data.lead } : l));
-      writeRaw(next);
-      notify();
-      return json.data.lead;
-    }
-  } catch (err) {
-    console.warn('[leadStore] release API failed', err);
+  const res = await fetch(`${API}/${encodeURIComponent(id)}/release`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({}),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json.success) throw new Error(json.error || 'Could not hand the lead back to AI');
+  if (json.data?.lead) {
+    writeRaw(readRaw().map((l) => (l.id === id ? { ...l, ...json.data.lead } : l)));
+    return json.data.lead;
   }
-  // The server could not be reached: keep the change in the local copy so the screen stays consistent.
-  const next = readRaw().map((l) => (l.id === id ? { ...l, autoReplyPaused: false, conversationState: 'AI_ACTIVE' as const, status: 'contacted' as const } : l));
-  writeRaw(next);
-  notify();
-  return next.find((l) => l.id === id);
+  return null;
 }
 
 export async function triggerHandoff(
@@ -201,7 +178,6 @@ export function addLeadFromInteraction(
   interaction: SocialInteraction,
   response: SocialResponse
 ): Lead {
-  clearLegacySeedData();
   const temperature = normalizeTemperature(response.leadTemperature);
   const score = clampScore(response.leadScore, temperature);
   const channel =
@@ -257,7 +233,6 @@ export function addLeadFromInteraction(
 
 /** Merge Instagram (or other) leads, de-duping by externalId / id */
 export function mergeLeads(incoming: Lead[]): number {
-  clearLegacySeedData();
   const existing = readRaw();
   const byKey = new Set(
     existing.flatMap((l) => [l.externalId, l.id].filter(Boolean) as string[])
@@ -275,15 +250,58 @@ export function mergeLeads(incoming: Lead[]): number {
   return fresh.length;
 }
 
-export function updateLeadStatus(id: string, status: Lead['status']) {
-  const next = readRaw().map((l) => (l.id === id ? { ...l, status } : l));
-  writeRaw(next);
-  void fetch(`${API}/${encodeURIComponent(id)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'include',
-    body: JSON.stringify({ status }),
-  }).catch(() => {});
+async function leadRequest<T>(method: string, url: string, body?: unknown): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method,
+      credentials: 'include',
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new Error('Could not reach the server. Check your connection and try again.');
+  }
+  const json = await res.json().catch(() => ({}));
+  if (res.status === 401) throw new Error('Your session expired — sign in again.');
+  if (!res.ok || !json.success) throw new Error(json.error || `Request failed (${res.status})`);
+  return json.data as T;
+}
+
+/** Change one lead's status. Resolves only after the server saved it; the local copy is updated from the server's answer. */
+export async function updateLeadStatus(id: string, status: Lead['status']): Promise<Lead> {
+  const saved = await leadRequest<Lead>('PATCH', `${API}/${encodeURIComponent(id)}`, { status });
+  writeRaw(readRaw().map((l) => (l.id === id ? { ...l, ...saved } : l)));
+  return saved;
+}
+
+export interface BulkLeadResult {
+  /** Ids the server actually changed or removed. */
+  done: string[];
+  /** Ids that were not found in this workspace. */
+  notFound: string[];
+}
+
+/** Move many leads to one status. Throws if the server changed none of them. */
+export async function bulkUpdateLeadStatus(ids: string[], status: Lead['status']): Promise<BulkLeadResult> {
+  const data = await leadRequest<{ updated: string[]; notFound: string[] }>('POST', `${API}/bulk`, { action: 'update', ids, patch: { status } });
+  const done = new Set(data.updated);
+  writeRaw(readRaw().map((l) => (done.has(l.id) ? { ...l, status } : l)));
+  return { done: data.updated, notFound: data.notFound };
+}
+
+/** Delete one lead on the server. Resolves only after it is really gone. */
+export async function deleteLead(id: string): Promise<void> {
+  await leadRequest<unknown>('DELETE', `${API}/${encodeURIComponent(id)}`);
+  writeRaw(readRaw().filter((l) => l.id !== id));
+}
+
+/** Delete many leads. Throws if the server removed none of them. */
+export async function bulkDeleteLeads(ids: string[]): Promise<BulkLeadResult> {
+  const data = await leadRequest<{ deleted: string[]; notFound: string[] }>('POST', `${API}/bulk`, { action: 'delete', ids });
+  const gone = new Set(data.deleted);
+  writeRaw(readRaw().filter((l) => !gone.has(l.id)));
+  return { done: data.deleted, notFound: data.notFound };
 }
 
 function normalizeTemperature(value: unknown): LeadTemperature {

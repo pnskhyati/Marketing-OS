@@ -303,8 +303,9 @@ const Dashboard: React.FC<DashboardProps> = ({ setCurrentView }) => {
                 <select
                   value={lead.status}
                   onChange={(e) => {
-                    updateLeadStatus(lead.id, e.target.value as Lead['status']);
-                    refreshLeads();
+                    void updateLeadStatus(lead.id, e.target.value as Lead['status'])
+                      .catch((err) => window.alert(err instanceof Error ? err.message : 'Could not update the lead'))
+                      .finally(() => refreshLeads());
                   }}
                   className="text-xs font-semibold bg-white rounded-full px-3 py-1.5 text-ink border-0 focus:outline-none focus:ring-2 focus:ring-soft-sky shrink-0"
                 >

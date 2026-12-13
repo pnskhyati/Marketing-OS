@@ -398,9 +398,9 @@ export default function NexoraApp({
                     scheduledPosts={scheduledPosts}
                     onNavigateSub={(sub) => handleSelectNav('content', sub)}
                     onSchedulePostSuccess={() => showToast('Broadcast Queued', 'Queued for release.')}
-                    onAddScheduledPost={handleAddScheduledPost}
-                    onDeleteScheduledPost={handleDeleteScheduledPost}
-                    onUpdateScheduledPost={handleUpdateScheduledPost}
+                    onAddScheduledPost={async (post) => { handleAddScheduledPost(post); return true; }}
+                    onDeleteScheduledPost={async (id) => { handleDeleteScheduledPost(id); return true; }}
+                    onUpdateScheduledPost={async (post) => { handleUpdateScheduledPost(post); return true; }}
                     isFirstRun={isFirstRun}
                   />
                 )}
@@ -421,9 +421,13 @@ export default function NexoraApp({
               <CampaignsView
                 campaigns={campaigns}
                 activeSubCategory={activeSubCategory}
-                onAddCampaign={handleAddCampaign}
-                onUpdateCampaign={(updated) => {
+                onAddCampaign={async (camp) => {
+                  handleAddCampaign(camp);
+                  return camp;
+                }}
+                onUpdateCampaign={async (updated) => {
                   setCampaigns(campaigns.map(c => c.id === updated.id ? updated : c));
+                  return updated;
                 }}
                 onNavigateToModule={(cat, sub) => handleSelectNav(cat as NavCategory, (sub as SubCategory) || 'overview')}
                 isFirstRun={isFirstRun}

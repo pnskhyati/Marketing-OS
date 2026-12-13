@@ -35,8 +35,10 @@ export type SortOption = 'Default' | 'ProgressDesc' | 'ProgressAsc' | 'StartNewe
 interface CampaignsViewProps {
   campaigns: Campaign[];
   activeSubCategory?: SubCategory;
-  onAddCampaign: (newCamp: Campaign) => void;
-  onUpdateCampaign?: (updatedCamp: Campaign) => void;
+  /** Each handler resolves with the saved campaign, or rejects if the server did not save it (the parent reports why). */
+  onAddCampaign: (newCamp: Campaign) => Promise<Campaign>;
+  onUpdateCampaign?: (updatedCamp: Campaign) => Promise<Campaign>;
+  onDeleteCampaign?: (id: string) => Promise<void>;
   onNavigateToModule?: (category: string, subCategory?: string) => void;
   isFirstRun?: boolean;
   companyName?: string;
@@ -74,6 +76,7 @@ export default function CampaignsView({
   activeSubCategory,
   onAddCampaign,
   onUpdateCampaign,
+  onDeleteCampaign,
   onNavigateToModule,
   isFirstRun = false,
   companyName,
@@ -126,10 +129,57 @@ export default function CampaignsView({
     setViewMode('create');
   };
 
-  const handleBlueprintGenerated = (newCampaign: Campaign, blueprint: CampaignBlueprint) => {
-    onAddCampaign(newCampaign);
-    setSelectedCampaign(newCampaign);
+  const handleBlueprintGenerated = async (newCampaign: Campaign, _blueprint: CampaignBlueprint) => {
+    // Only move on once the server has stored it; a rejection keeps the user on the form.
+    const saved = await onAddCampaign(newCampaign);
+    setSelectedCampaign(saved);
     setViewMode('blueprint');
+  };
+
+  // ---- edit / delete (always confirmed by the server before the screen changes)
+  const [editing, setEditing] = useState<Campaign | null>(null);
+  const [editDraft, setEditDraft] = useState<Partial<Campaign>>({});
+  const [isSaving, setIsSaving] = useState(false);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+
+  const openEdit = (campaign: Campaign) => {
+    setEditing(campaign);
+    setEditDraft({
+      name: campaign.name,
+      objective: campaign.objective,
+      status: campaign.status,
+      budget: campaign.budget,
+      startDate: campaign.startDate,
+      endDate: campaign.endDate,
+      progress: campaign.progress,
+    });
+  };
+
+  const handleSaveEdit = async () => {
+    if (!editing || !onUpdateCampaign || isSaving) return;
+    setIsSaving(true);
+    try {
+      await onUpdateCampaign({ ...editing, ...editDraft } as Campaign);
+      setEditing(null);
+    } catch {
+      /* parent showed the error; keep the dialog open so edits are not lost */
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleDeleteCampaign = async (campaign: Campaign) => {
+    if (!onDeleteCampaign || pendingDeleteId) return;
+    if (!window.confirm(`Delete campaign "${campaign.name}"? This cannot be undone.`)) return;
+    setPendingDeleteId(campaign.id);
+    try {
+      await onDeleteCampaign(campaign.id);
+      if (selectedCampaign?.id === campaign.id) setSelectedCampaign(null);
+    } catch {
+      /* parent showed the error */
+    } finally {
+      setPendingDeleteId(null);
+    }
   };
 
   const handleSelectCampaignForBlueprint = (campaign: Campaign) => {
@@ -168,15 +218,17 @@ export default function CampaignsView({
     setViewMode('blueprint');
   };
 
-  const handleStartCampaign = () => {
-    if (selectedCampaign) {
-      const updated: Campaign = {
-        ...selectedCampaign,
-        status: 'Active',
-        progress: selectedCampaign.progress < 20 ? 25 : selectedCampaign.progress
-      };
-      setSelectedCampaign(updated);
-      onUpdateCampaign?.(updated);
+  const handleStartCampaign = async () => {
+    if (!selectedCampaign || !onUpdateCampaign) return;
+    const updated: Campaign = {
+      ...selectedCampaign,
+      status: 'Active',
+      progress: selectedCampaign.progress < 20 ? 25 : selectedCampaign.progress
+    };
+    try {
+      setSelectedCampaign(await onUpdateCampaign(updated));
+    } catch {
+      /* parent showed the error; the campaign keeps its saved status */
     }
   };
 
@@ -1032,16 +1084,47 @@ export default function CampaignsView({
                     </span>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSelectCampaignForBlueprint(campaign);
-                    }}
-                    className="px-3 py-1.5 border border-[rgba(169,191,165,0.3)] text-[10px] uppercase font-mono tracking-wider text-[#E8E9D8] hover:bg-[#0D2D2A] transition-colors cursor-pointer shrink-0"
-                  >
-                    Blueprint &rarr;
-                  </button>
+                  <div className="flex flex-col items-stretch gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleSelectCampaignForBlueprint(campaign);
+                      }}
+                      className="px-3 py-1.5 border border-[rgba(169,191,165,0.3)] text-[10px] uppercase font-mono tracking-wider text-[#E8E9D8] hover:bg-[#0D2D2A] transition-colors cursor-pointer"
+                    >
+                      Blueprint &rarr;
+                    </button>
+                    {(onUpdateCampaign || onDeleteCampaign) && (
+                      <div className="flex gap-1.5">
+                        {onUpdateCampaign && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openEdit(campaign);
+                            }}
+                            className="flex-1 px-2 py-1 border border-[rgba(169,191,165,0.3)] text-[10px] uppercase font-mono tracking-wider text-[#E8E9D8] hover:bg-[#0D2D2A] transition-colors cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                        )}
+                        {onDeleteCampaign && (
+                          <button
+                            type="button"
+                            disabled={pendingDeleteId === campaign.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteCampaign(campaign);
+                            }}
+                            className="flex-1 px-2 py-1 border border-rose-500/40 text-[10px] uppercase font-mono tracking-wider text-rose-400 hover:bg-rose-950/40 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {pendingDeleteId === campaign.id ? '…' : 'Delete'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             );
@@ -1061,6 +1144,74 @@ export default function CampaignsView({
           />
         )}
       </div>
+
+      {/* Edit campaign dialog */}
+      {editing && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true" aria-label="Edit campaign">
+          <div className="w-full max-w-lg space-y-4 border border-[rgba(169,191,165,0.3)] bg-[#071C1A] p-6 text-[#E8E9D8]">
+            <h3 className="serif text-xl font-light">Edit campaign</h3>
+            {([
+              ['name', 'Name'],
+              ['objective', 'Objective'],
+              ['budget', 'Budget'],
+              ['startDate', 'Start date'],
+              ['endDate', 'End date'],
+            ] as const).map(([field, label]) => (
+              <label key={field} className="block text-[11px] font-mono uppercase tracking-wider text-[#A9BFA5]">
+                {label}
+                <input
+                  value={String(editDraft[field] ?? '')}
+                  onChange={(e) => setEditDraft((d) => ({ ...d, [field]: e.target.value }))}
+                  className="mt-1 w-full border border-[rgba(169,191,165,0.3)] bg-[#061816] px-3 py-2 text-sm normal-case tracking-normal text-[#E8E9D8]"
+                />
+              </label>
+            ))}
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block text-[11px] font-mono uppercase tracking-wider text-[#A9BFA5]">
+                Status
+                <select
+                  value={editDraft.status}
+                  onChange={(e) => setEditDraft((d) => ({ ...d, status: e.target.value as Campaign['status'] }))}
+                  className="mt-1 w-full border border-[rgba(169,191,165,0.3)] bg-[#061816] px-3 py-2 text-sm normal-case tracking-normal text-[#E8E9D8]"
+                >
+                  {['Draft', 'Planning', 'Active', 'Completed', 'Scheduled'].map((st) => (
+                    <option key={st} value={st}>{st}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-[11px] font-mono uppercase tracking-wider text-[#A9BFA5]">
+                Progress %
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={editDraft.progress ?? 0}
+                  onChange={(e) => setEditDraft((d) => ({ ...d, progress: Math.max(0, Math.min(100, Number(e.target.value) || 0)) }))}
+                  className="mt-1 w-full border border-[rgba(169,191,165,0.3)] bg-[#061816] px-3 py-2 text-sm text-[#E8E9D8]"
+                />
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditing(null)}
+                disabled={isSaving}
+                className="border border-[rgba(169,191,165,0.3)] px-4 py-2 text-xs font-mono uppercase tracking-wider cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSaveEdit()}
+                disabled={isSaving || !String(editDraft.name ?? '').trim()}
+                className="bg-emerald-600 px-4 py-2 text-xs font-mono uppercase tracking-wider text-white cursor-pointer disabled:opacity-50"
+              >
+                {isSaving ? 'Saving…' : 'Save changes'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Date Range & Sort Calendar Modal */}
       <DateRangeCalendarModal

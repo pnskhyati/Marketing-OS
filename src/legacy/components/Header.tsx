@@ -16,6 +16,7 @@ const VIEW_LABELS: Record<View, string> = {
   linkedin: 'Social Hub',
   automation: 'Lead Inbox',
   chat: 'AI Assistant',
+  agents: 'Agents',
   admin: 'Admin Console',
 };
 

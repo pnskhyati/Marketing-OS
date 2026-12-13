@@ -21,7 +21,8 @@ import { blueprintFromLivePlan, buildCampaignBrief } from './liveCampaignUtils';
 
 interface CampaignCreationFlowProps {
   onBack: () => void;
-  onBlueprintGenerated: (campaign: Campaign, blueprint: CampaignBlueprint) => void;
+  /** Saves the campaign. Rejects if the server did not store it (the parent reports why); the form is kept so nothing is lost. */
+  onBlueprintGenerated: (campaign: Campaign, blueprint: CampaignBlueprint) => Promise<void> | void;
   /** Prefill from company profile when available */
   initialFormPatch?: Partial<CampaignFormData>;
   companyName?: string;
@@ -213,8 +214,13 @@ export default function CampaignCreationFlow({
         owner: 'You',
         blueprint,
       };
-      setIsGenerating(false);
-      onBlueprintGenerated(newCampaign, blueprint);
+      try {
+        await onBlueprintGenerated(newCampaign, blueprint);
+      } catch {
+        /* the parent already told the user the campaign was not saved; stay on the form */
+      } finally {
+        setIsGenerating(false);
+      }
     })();
   };
 

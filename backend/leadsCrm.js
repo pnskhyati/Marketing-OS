@@ -416,6 +416,85 @@ async function updateLead(id, rawPatch) {
   return toClientLead(store.leads[idx]);
 }
 
+/** Statuses a person may set from the UI (the schema's own values). */
+const CLIENT_SETTABLE_STATUS = ['new', 'contacted', 'qualified', 'closed', 'handed_off'];
+const TEMPERATURES = ['hot', 'warm', 'cold'];
+const MAX_BULK_IDS = 200;
+
+class LeadInputError extends Error {}
+
+/** Validate a patch that came from a browser. Only whitelisted, type-checked fields get through. */
+function sanitizeClientLeadPatch(body) {
+  const src = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const patch = {};
+  if (src.status !== undefined) {
+    if (!CLIENT_SETTABLE_STATUS.includes(src.status)) throw new LeadInputError(`status must be one of: ${CLIENT_SETTABLE_STATUS.join(', ')}`);
+    patch.status = src.status;
+  }
+  if (src.temperature !== undefined) {
+    if (!TEMPERATURES.includes(src.temperature)) throw new LeadInputError(`temperature must be one of: ${TEMPERATURES.join(', ')}`);
+    patch.temperature = src.temperature;
+  }
+  if (src.score !== undefined) {
+    const n = Number(src.score);
+    if (!Number.isFinite(n) || n < 0 || n > 100) throw new LeadInputError('score must be between 0 and 100');
+    patch.score = Math.round(n);
+  }
+  for (const key of ['author', 'phone', 'email', 'intentSummary']) {
+    if (src[key] === undefined) continue;
+    if (typeof src[key] !== 'string' || src[key].length > 2000) throw new LeadInputError(`${key} must be a string up to 2000 characters`);
+    patch[key] = src[key].trim();
+  }
+  if (!Object.keys(patch).length) throw new LeadInputError('No valid fields to update');
+  return patch;
+}
+
+function sanitizeIds(ids) {
+  if (!Array.isArray(ids) || !ids.length) throw new LeadInputError('ids must be a non-empty array');
+  const clean = [...new Set(ids.map((i) => (typeof i === 'string' ? i.trim() : '')).filter(Boolean))];
+  if (!clean.length) throw new LeadInputError('ids must be non-empty strings');
+  if (clean.length > MAX_BULK_IDS) throw new LeadInputError(`At most ${MAX_BULK_IDS} leads per request`);
+  return clean;
+}
+
+/** Delete one lead (and its messages) from the current workspace. Returns true only if a lead was actually removed. */
+async function deleteLead(id) {
+  const ws = workspaceContext.current();
+  if (mongoReady()) {
+    const res = await Lead.deleteOne({ id, ...workspaceContext.mongoFilter(ws) });
+    if (!res.deletedCount) return false;
+    await LeadMessage.deleteMany({ leadId: id, ...workspaceContext.mongoFilter(ws) });
+    return true;
+  }
+  const store = readFile();
+  const idx = store.leads.findIndex((l) => l.id === id && workspaceContext.owns(l, ws));
+  if (idx < 0) return false;
+  store.leads.splice(idx, 1);
+  store.messages = (store.messages || []).filter((m) => !(m.leadId === id && workspaceContext.owns(m, ws)));
+  writeFile(store);
+  return true;
+}
+
+/** Apply the same patch to many leads. Reports exactly which ids changed and which were not found in this workspace. */
+async function bulkUpdateLeads(ids, patch) {
+  const updated = [];
+  const notFound = [];
+  for (const id of ids) {
+    const lead = await updateLead(id, patch);
+    (lead ? updated : notFound).push(id);
+  }
+  return { updated, notFound };
+}
+
+async function bulkDeleteLeads(ids) {
+  const deleted = [];
+  const notFound = [];
+  for (const id of ids) {
+    ((await deleteLead(id)) ? deleted : notFound).push(id);
+  }
+  return { deleted, notFound };
+}
+
 async function addMessage({ leadId, role, text, channelMessageId }) {
   const ws = workspaceContext.current();
   if (!(await getLead(leadId))) throw new Error('Lead not found');
@@ -628,11 +707,49 @@ function mountRoutes(app, { requireAuth } = {}) {
 
   app.patch('/api/leads/:id', guard, async (req, res) => {
     try {
-      const lead = await updateLead(req.params.id, req.body || {});
+      const patch = sanitizeClientLeadPatch(req.body);
+      const lead = await updateLead(req.params.id, patch);
       if (!lead) return res.status(404).json({ success: false, error: 'Lead not found' });
       res.json({ success: true, data: lead });
     } catch (err) {
-      res.status(500).json({ success: false, error: err.message });
+      if (err instanceof LeadInputError) return res.status(400).json({ success: false, error: err.message });
+      console.error('[Leads] update', err.message);
+      res.status(500).json({ success: false, error: 'Could not update the lead' });
+    }
+  });
+
+  app.delete('/api/leads/:id', guard, async (req, res) => {
+    try {
+      const removed = await deleteLead(req.params.id);
+      if (!removed) return res.status(404).json({ success: false, error: 'Lead not found' });
+      res.json({ success: true, data: { id: req.params.id } });
+    } catch (err) {
+      console.error('[Leads] delete', err.message);
+      res.status(500).json({ success: false, error: 'Could not delete the lead' });
+    }
+  });
+
+  // Bulk stage change / delete. `data.updated|deleted` lists what really changed; `notFound` what was not in this workspace.
+  app.post('/api/leads/bulk', guard, async (req, res) => {
+    try {
+      const { action } = req.body || {};
+      const ids = sanitizeIds(req.body?.ids);
+      if (action === 'update') {
+        const patch = sanitizeClientLeadPatch(req.body?.patch);
+        const result = await bulkUpdateLeads(ids, patch);
+        if (!result.updated.length) return res.status(404).json({ success: false, error: 'No matching leads found', data: result });
+        return res.json({ success: true, data: result });
+      }
+      if (action === 'delete') {
+        const result = await bulkDeleteLeads(ids);
+        if (!result.deleted.length) return res.status(404).json({ success: false, error: 'No matching leads found', data: result });
+        return res.json({ success: true, data: result });
+      }
+      res.status(400).json({ success: false, error: 'action must be "update" or "delete"' });
+    } catch (err) {
+      if (err instanceof LeadInputError) return res.status(400).json({ success: false, error: err.message });
+      console.error('[Leads] bulk', err.message);
+      res.status(500).json({ success: false, error: 'Bulk action failed' });
     }
   });
 
@@ -745,6 +862,10 @@ module.exports = {
   getMessages,
   upsertLead,
   updateLead,
+  deleteLead,
+  bulkUpdateLeads,
+  bulkDeleteLeads,
+  sanitizeClientLeadPatch,
   addMessage,
   getCounts,
   listWorkspaceIds,

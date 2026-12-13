@@ -500,14 +500,15 @@ export default function SeoGeoPanel({
         ) : (
           <ul className="space-y-2">
             {filtered.map((rec) => (
-              <RecommendationCard
-                key={rec.id}
-                rec={rec}
-                isLight={isLight}
-                busy={busyId === rec.id}
-                onStatus={onStatus}
-                onDraft={onDraft}
-              />
+              <React.Fragment key={rec.id}>
+                <RecommendationCard
+                  rec={rec}
+                  isLight={isLight}
+                  busy={busyId === rec.id}
+                  onStatus={onStatus}
+                  onDraft={onDraft}
+                />
+              </React.Fragment>
             ))}
           </ul>
         ))}

@@ -12,6 +12,7 @@ import InfoModal from './components/InfoModal';
 import AuthModal, { UserSession } from './components/AuthModal';
 import OnboardingFlow, { OnboardingData } from './components/OnboardingFlow';
 import { getCurrentUser, logout } from './legacy/services/authService';
+import { clearLeadCache } from './legacy/services/leadStore';
 import { getCompanySetup } from './legacy/services/companyService';
 
 function sessionFromUser(user: { id: string; email: string; name?: string; role?: string }): UserSession {
@@ -133,6 +134,7 @@ export default function App() {
 
   const handleReturnToLanding = () => {
     void logout().finally(() => {
+      clearLeadCache();
       setCurrentUser(null);
       setInApp(false);
       setSetupComplete(false);

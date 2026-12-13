@@ -335,8 +335,9 @@ const LeadsPipeline: React.FC = () => {
                   <select
                     value={selected.status}
                     onChange={(e) => {
-                      updateLeadStatus(selected.id, e.target.value as Lead['status']);
-                      void refresh().then(() => loadDetail(selected.id));
+                      void updateLeadStatus(selected.id, e.target.value as Lead['status'])
+                        .catch((err) => window.alert(err instanceof Error ? err.message : 'Could not update the lead'))
+                        .finally(() => void refresh().then(() => loadDetail(selected.id)));
                     }}
                     className="text-xs font-semibold bg-soft-bg rounded-full px-3 py-1.5 text-ink border-0 focus:outline-none focus:ring-2 focus:ring-soft-sky"
                   >

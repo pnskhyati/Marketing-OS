@@ -1,21 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import CampaignsView from './CampaignsView';
 import type { Campaign, NavCategory, SubCategory } from '../../types';
 import type { CampaignFormData } from '../../data/campaignBlueprintGenerator';
 import { getCompanyProfile } from '../../legacy/services/companyService';
-
-const CAMPAIGNS_KEY = 'nexora-campaigns';
-
-function loadCampaigns(): Campaign[] {
-  try {
-    const raw = localStorage.getItem(CAMPAIGNS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as Campaign[];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
+import { campaignsApi } from '../../legacy/services/workspaceRecordsService';
 
 interface LiveCampaignsProps {
   activeSubCategory: SubCategory;
@@ -24,17 +12,37 @@ interface LiveCampaignsProps {
 }
 
 export default function LiveCampaigns({ activeSubCategory, onNavigate, onNotify }: LiveCampaignsProps) {
-  const [campaigns, setCampaigns] = useState<Campaign[]>(() => loadCampaigns());
+  // Campaigns live on the server for this workspace. Nothing is kept in browser storage.
+  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [loadError, setLoadError] = useState('');
   const [companyName, setCompanyName] = useState('');
   const [formPatch, setFormPatch] = useState<Partial<CampaignFormData>>();
 
-  useEffect(() => {
+  const loadCampaigns = useCallback(async () => {
+    setLoadState('loading');
     try {
-      localStorage.setItem(CAMPAIGNS_KEY, JSON.stringify(campaigns.slice(0, 50)));
-    } catch {
-      /* ignore */
+      setCampaigns(await campaignsApi.list());
+      setLoadState('ready');
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not load campaigns');
+      setLoadState('error');
     }
-  }, [campaigns]);
+  }, []);
+
+  useEffect(() => {
+    void loadCampaigns();
+  }, [loadCampaigns]);
+
+  /** Run a server call; on failure tell the user and re-throw so the screen does not pretend it worked. */
+  const persist = async <T,>(failTitle: string, call: () => Promise<T>): Promise<T> => {
+    try {
+      return await call();
+    } catch (err) {
+      onNotify?.(failTitle, err instanceof Error ? err.message : 'The server did not save the change.');
+      throw err;
+    }
+  };
 
   useEffect(() => {
     void getCompanyProfile()
@@ -59,18 +67,42 @@ export default function LiveCampaigns({ activeSubCategory, onNavigate, onNotify 
       .catch(() => undefined);
   }, []);
 
+  if (loadState === 'loading') {
+    return <div className="py-16 text-center text-sm text-[#A9BFA5]" role="status">Loading campaigns…</div>;
+  }
+  if (loadState === 'error') {
+    return (
+      <div className="py-16 text-center space-y-3" role="alert">
+        <p className="text-sm text-rose-400">Could not load your campaigns: {loadError}</p>
+        <button type="button" onClick={() => void loadCampaigns()} className="border border-[rgba(169,191,165,0.3)] px-4 py-2 text-xs font-mono uppercase tracking-wider text-[#E8E9D8] cursor-pointer">
+          Try again
+        </button>
+      </div>
+    );
+  }
+
   return (
     <CampaignsView
       campaigns={campaigns}
       activeSubCategory={activeSubCategory}
       companyName={companyName}
       initialFormPatch={formPatch}
-      onAddCampaign={(camp) => {
-        setCampaigns((prev) => [camp, ...prev]);
-        onNotify?.('Campaign created', `"${camp.name}" saved — powered by live AI plan when available.`);
+      onAddCampaign={async (camp) => {
+        const saved = await persist('Campaign not saved', () => campaignsApi.create(camp));
+        setCampaigns((prev) => [saved, ...prev]);
+        onNotify?.('Campaign created', `"${saved.name}" saved to your workspace.`);
+        return saved;
       }}
-      onUpdateCampaign={(updated) => {
-        setCampaigns((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      onUpdateCampaign={async (updated) => {
+        const saved = await persist('Campaign not updated', () => campaignsApi.update(updated));
+        setCampaigns((prev) => prev.map((c) => (c.id === saved.id ? saved : c)));
+        onNotify?.('Campaign updated', `"${saved.name}" saved.`);
+        return saved;
+      }}
+      onDeleteCampaign={async (id) => {
+        await persist('Campaign not deleted', () => campaignsApi.remove(id));
+        setCampaigns((prev) => prev.filter((c) => c.id !== id));
+        onNotify?.('Campaign deleted', 'The campaign was removed from your workspace.');
       }}
       onNavigateToModule={(cat, sub) => onNavigate(cat as NavCategory, (sub as SubCategory) || undefined)}
       isFirstRun={campaigns.length === 0}
