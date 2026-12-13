@@ -25,3 +25,7 @@ backend/data/
 *.njsproj
 *.sln
 *.sw?
+ai-service/__pycache__/
+ai-service/**/__pycache__/
+*.pyc
+.pytest_cache/

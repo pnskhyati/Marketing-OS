@@ -2,6 +2,8 @@
  * Lead lifecycle: qualify → schedule follow-up → reactivate dormant leads.
  * Persists followUps[] on each CRM lead (Mongo + file store via leadsCrm.updateLead).
  */
+const aiService = require('./aiService');
+
 const MS_HOUR = 60 * 60 * 1000;
 const MS_DAY = 24 * MS_HOUR;
 
@@ -87,71 +89,97 @@ function hoursUntilFollowUp(lead) {
 }
 
 /**
- * After capture / engage / qualify — ensure a pending follow-up exists.
+ * Lifecycle decision for a lead (JS reference implementation; the Python service computes the same).
+ * Pure: returns what to change, without ids or timestamps.
+ *   { skip: true }  or  { skip: false, patch, newFollowUps }  (newFollowUps newest-first)
  */
-async function onLeadUpdated(leadsCrm, lead, { reason } = {}) {
-  if (!lead || lead.status === 'closed') return lead;
+function planLeadUpdateJS(lead, { reason, now = Date.now() } = {}) {
+  if (!lead || lead.status === 'closed') return { skip: true };
 
-  let followUps = normalizeFollowUps(lead.followUps);
+  const followUps = normalizeFollowUps(lead.followUps);
   const patch = { lifecycleStage: lead.lifecycleStage || 'captured' };
 
   const score = lead.score ?? 0;
   if (score >= 70 || lead.status === 'qualified') patch.lifecycleStage = 'qualified';
   else if (lead.suggestedReply || lead.lastMessageAt) patch.lifecycleStage = 'engaged';
 
+  const created = [];
   if (!lead.autoReplyPaused && lead.status !== 'handed_off' && !hasPendingType(followUps, 'follow_up')) {
     const title = lead.nextBestAction || 'Follow up on conversation';
-    const dueAt = new Date(Date.now() + hoursUntilFollowUp(lead) * MS_HOUR).toISOString();
-    followUps = [
-      {
-        id: newFollowUpId(),
-        type: 'follow_up',
-        status: 'pending',
-        title,
-        draft: buildFollowUpDraft(lead, title),
-        dueAt,
-        channel: lead.channel || 'manual',
-        owner: lead.autoReplyPaused ? 'human' : 'ai',
-        createdAt: new Date().toISOString(),
-        reason: reason || 'auto_after_engagement',
-      },
-      ...followUps,
-    ].slice(0, 20);
-    patch.followUps = followUps;
+    const dueAt = new Date(now + hoursUntilFollowUp(lead) * MS_HOUR).toISOString();
+    created.push({
+      type: 'follow_up',
+      status: 'pending',
+      title,
+      draft: buildFollowUpDraft(lead, title),
+      dueAt,
+      channel: lead.channel || 'manual',
+      owner: lead.autoReplyPaused ? 'human' : 'ai',
+      reason: reason || 'auto_after_engagement',
+    });
     patch.nextFollowUpAt = dueAt;
   }
 
   const lastAt = lead.lastMessageAt ? new Date(lead.lastMessageAt).getTime() : 0;
-  const dormantMs = DORMANT_DAYS * MS_DAY;
-  if (
-    lastAt &&
-    Date.now() - lastAt > dormantMs &&
-    lead.status !== 'closed' &&
-    !hasPendingType(followUps, 'reactivation')
-  ) {
-    const title = 'Re-engage dormant lead';
-    const dueAt = new Date().toISOString();
-    const reactivation = {
-      id: newFollowUpId(),
+  if (lastAt && now - lastAt > DORMANT_DAYS * MS_DAY && !hasPendingType(followUps, 'reactivation')) {
+    const dueAt = new Date(now).toISOString();
+    created.unshift({
       type: 'reactivation',
       status: 'pending',
-      title,
+      title: 'Re-engage dormant lead',
       draft: `Hi ${(lead.author || 'there').split(' ')[0]}, we noticed it has been a while since we connected. Still interested in learning more from ${brandName()}?`,
       dueAt,
       channel: lead.channel || 'manual',
       owner: 'ai',
-      createdAt: new Date().toISOString(),
       reason: 'dormant_detected',
-    };
-    followUps = [reactivation, ...followUps].slice(0, 20);
-    patch.followUps = followUps;
+    });
     patch.reactivationEligible = true;
     patch.nextFollowUpAt = patch.nextFollowUpAt || dueAt;
     patch.lifecycleStage = 'dormant';
   }
 
-  if (Object.keys(patch).length <= 1 && !patch.followUps) return lead;
-  return leadsCrm.updateLead(lead.id, patch);
+  return created.length ? { skip: false, patch, newFollowUps: created } : { skip: true };
+}
+
+/** Same decision, computed by the Python AI service. Errors propagate. */
+function planLeadUpdateAI(lead, { reason, now = Date.now() } = {}) {
+  const lastMessageAtMs = lead.lastMessageAt ? new Date(lead.lastMessageAt).getTime() : null;
+  const subset = {};
+  for (const k of ['id', 'status', 'score', 'suggestedReply', 'lastMessageAt', 'autoReplyPaused', 'followUps', 'nextBestAction', 'scoreBand', 'temperature', 'channel', 'author', 'lifecycleStage']) {
+    if (lead[k] !== undefined) subset[k] = lead[k];
+  }
+  return aiService.post('/v1/leads/lifecycle/plan', {
+    lead: subset,
+    nowMs: now,
+    lastMessageAtMs: Number.isFinite(lastMessageAtMs) ? lastMessageAtMs : null,
+    brand: brandName(),
+    reason: reason || null,
+  });
+}
+
+/**
+ * After capture / engage / qualify — ensure a pending follow-up exists.
+ */
+async function onLeadUpdated(leadsCrm, lead, { reason } = {}) {
+  if (!lead || lead.status === 'closed') return lead;
+
+  const plan = aiService.enabled() ? await planLeadUpdateAI(lead, { reason }) : planLeadUpdateJS(lead, { reason });
+  if (plan.skip) return lead;
+
+  const existing = normalizeFollowUps(lead.followUps);
+  const created = plan.newFollowUps.map((f) => ({
+    id: newFollowUpId(),
+    ...f,
+    createdAt: new Date().toISOString(),
+  }));
+  return leadsCrm.updateLead(lead.id, { ...plan.patch, followUps: [...created, ...existing].slice(0, 20) });
+}
+
+const localTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+/** Queue rows + pipeline summary from the Python service (same output as flattenQueue / pipelineSummary). */
+function queueAndSummaryAI(leads) {
+  return aiService.post('/v1/leads/lifecycle/queue', { leads, nowMs: Date.now(), tz: localTimeZone() });
 }
 
 function flattenQueue(leads) {
@@ -190,6 +218,7 @@ function flattenQueue(leads) {
 
 async function getFollowUpQueue(leadsCrm) {
   const leads = await leadsCrm.listLeads({ limit: 500 });
+  if (aiService.enabled()) return (await queueAndSummaryAI(leads)).queue;
   return flattenQueue(leads);
 }
 
@@ -311,9 +340,11 @@ function pipelineSummary(leads) {
 function mountRoutes(app, leadsCrm, guard) {
   app.get('/api/leads/follow-ups/queue', guard, async (_req, res) => {
     try {
-      const queue = await getFollowUpQueue(leadsCrm);
       const leads = await leadsCrm.listLeads({ limit: 500 });
-      res.json({ success: true, data: { queue, summary: pipelineSummary(leads) } });
+      const { queue, summary } = aiService.enabled()
+        ? await queueAndSummaryAI(leads)
+        : { queue: flattenQueue(leads), summary: pipelineSummary(leads) };
+      res.json({ success: true, data: { queue, summary } });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -322,7 +353,7 @@ function mountRoutes(app, leadsCrm, guard) {
   app.get('/api/leads/lifecycle/summary', guard, async (_req, res) => {
     try {
       const leads = await leadsCrm.listLeads({ limit: 500 });
-      res.json({ success: true, data: pipelineSummary(leads) });
+      res.json({ success: true, data: aiService.enabled() ? (await queueAndSummaryAI(leads)).summary : pipelineSummary(leads) });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -383,6 +414,7 @@ module.exports = {
   processDueFollowUps,
   scanAllLeads,
   pipelineSummary,
+  planLeadUpdateJS, // reference implementation, exported for parity tests
   mountRoutes,
   DORMANT_DAYS,
   REACTIVATION_DAYS,

@@ -12,6 +12,7 @@ const path = require('path');
 const crypto = require('crypto');
 const embeddings = require('./knowledge/embeddings');
 const workspaceContext = require('./workspaceContext');
+const ai = require('./aiService');
 
 const DEFAULT_WORKSPACE = workspaceContext.DEFAULT_WORKSPACE;
 const DEFAULT_KB = path.join(__dirname, 'data', 'knowledge', 'nexora-lead-rag.json');
@@ -217,11 +218,60 @@ function baselineChunk(idx) {
   return idx.chunks.find((c) => c.id === 'company-facts') || idx.chunks.find((c) => c.id === 'company-voice-profile') || null;
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Optional delegation to the Python AI service (ai-service/). Active only when AI_SERVICE_URL is set.
+// Node stays the system of record: it loads this workspace's chunks (+ stored vectors) and sends them in
+// each request, so the Python side is stateless and can never reach another workspace's data.
+// Unreachable / unconfigured service (status 0 or 503) falls back to the built-in JS implementation below;
+// any other service error is raised, never papered over.
+// ---------------------------------------------------------------------------------------------------------
+function remoteChunks(idx) {
+  return idx.chunks.map((c, i) => {
+    const out = { ...c };
+    if (idx.vectors[i]) {
+      out.vector = idx.vectors[i];
+      if (idx.questionVectors[i]?.length) out.question_vectors = idx.questionVectors[i];
+    }
+    return out;
+  });
+}
+
+async function viaService(route, body, ws, local) {
+  if (!ai.enabled()) return local();
+  try {
+    return await ai.post(`/v1/rag/${route}`, body, { workspaceId: wsId(ws) });
+  } catch (err) {
+    if (err.status === 0 || err.status === 503) {
+      console.warn(`[RAG] AI service unavailable for ${route} (${err.message}); using built-in retrieval`);
+      return local();
+    }
+    throw err;
+  }
+}
+
 /**
  * Compute the raw retrieval signals for a question (no thresholds applied).
  * Exposed so evaluation can study the signals; search() turns them into a grounded / not-grounded decision.
  */
 async function analyzeQuery(query, { ws, useQuestions = QUESTION_EXPANSION } = {}) {
+  if (ai.enabled()) {
+    const idx = getIndex(ws);
+    const remote = await viaService('analyze', { query: String(query), chunks: remoteChunks(idx), use_questions: useQuestions }, ws, () => null);
+    if (remote) {
+      return {
+        idx,
+        ranked: remote.ranked,
+        hybrid: remote.hybrid,
+        topSimilarity: remote.topSimilarity,
+        topQuestionSimilarity: remote.topQuestionSimilarity,
+        topCoverage: remote.topCoverage,
+      };
+    }
+  }
+  return analyzeQueryLocal(query, { ws, useQuestions });
+}
+
+async function analyzeQueryLocal(query, { ws, useQuestions = QUESTION_EXPANSION } = {}) {
   const idx = getIndex(ws);
   const qTokens = [...new Set(tokenize(query))];
   const lexical = qTokens.length && idx.chunks.length ? bm25(idx, qTokens) : [];
@@ -282,6 +332,20 @@ async function analyzeQuery(query, { ws, useQuestions = QUESTION_EXPANSION } = {
  * Only called for borderline retrievals; fails closed (false) on any error or timeout.
  */
 async function verifyAnswerable(query, chunks) {
+  if (ai.enabled()) {
+    // The service's checker fails closed too; an unreachable service means "not answerable", as before.
+    try {
+      const out = await ai.post('/v1/rag/verify', { query: String(query), chunks: chunks.map(({ id, title, text, tags }) => ({ id, title, text, tags })) });
+      return out.answerable === true;
+    } catch (err) {
+      if (err.status === 0 || err.status === 503) return verifyAnswerableLocal(query, chunks);
+      return false;
+    }
+  }
+  return verifyAnswerableLocal(query, chunks);
+}
+
+async function verifyAnswerableLocal(query, chunks) {
   const key = hashText(`${query.toLowerCase()}|${chunks.map((c) => c.id).join(',')}`);
   if (verdictCache.has(key)) return verdictCache.get(key);
   let verdict = false;
@@ -316,7 +380,41 @@ Does one of the passages DIRECTLY state the information needed to answer this qu
  * Hybrid search with a grounding signal.
  * @returns {Promise<{chunks: object[], grounded: boolean, verified: boolean, confidence: 'high'|'medium'|'low', mode: 'hybrid'|'keyword', topSimilarity: number|null, topQuestionSimilarity: number|null, topCoverage: number, conflict: boolean, conflicts: {id: string, topic: string}[]}>}
  */
-async function search(
+async function search(query, options = {}) {
+  // A caller-supplied verifier is a JS function and cannot cross the wire: that case stays local.
+  if (ai.enabled() && (options.verifier === undefined || options.verifier === verifyAnswerable)) {
+    const idx = getIndex(options.ws);
+    const body = {
+      query: String(query),
+      chunks: remoteChunks(idx),
+      top_k: options.topK,
+      min_similarity: options.minSimilarity,
+      min_question_similarity: options.minQuestionSimilarity,
+      use_questions: options.useQuestions,
+      verify: options.verify,
+    };
+    const remote = await viaService('search', body, options.ws, () => null);
+    if (remote) return withConflicts(remote, options.ws);
+  }
+  return searchLocal(query, options);
+}
+
+/** Conflicts live in Node's store, so they are attached here for both the local and the remote result. */
+function withConflicts(result, ws) {
+  let conflicts = [];
+  if (result.grounded) {
+    try {
+      conflicts = require('./knowledge/conflicts')
+        .openForChunks(result.chunks.map((c) => c.id), ws)
+        .map((c) => ({ id: c.id, topic: c.topic }));
+    } catch {
+      conflicts = [];
+    }
+  }
+  return { ...result, conflict: conflicts.length > 0, conflicts };
+}
+
+async function searchLocal(
   query,
   {
     topK = 5,
@@ -328,7 +426,7 @@ async function search(
     verifier = verifyAnswerable,
   } = {}
 ) {
-  const a = await analyzeQuery(query, { ws, useQuestions });
+  const a = await analyzeQueryLocal(query, { ws, useQuestions });
   const { idx } = a;
   const empty = { chunks: [], grounded: false, verified: false, confidence: 'low', mode: 'keyword', topSimilarity: null, topQuestionSimilarity: null, topCoverage: 0, conflict: false, conflicts: [] };
   if (!idx.chunks.length) return empty;
@@ -460,6 +558,49 @@ function retrieveWithFallback(query, { topK = 4, ws } = {}) {
 function formatContext(chunks) {
   if (!chunks.length) return 'No matching knowledge documents were retrieved.';
   return chunks.map((c, i) => `[Doc ${i + 1} | id=${c.id}] ${c.title}\n${c.text}`).join('\n\n');
+}
+
+/**
+ * Async variants of the synchronous helpers. They use the Python service when it is enabled and otherwise
+ * return the built-in synchronous result, so a caller that can await may always use these.
+ */
+async function retrieveRemote(query, { topK = 4, ws } = {}) {
+  if (!ai.enabled()) return retrieve(query, { topK, ws });
+  const out = await viaService('retrieve', { query: String(query), chunks: remoteChunks(getIndex(ws)), top_k: topK }, ws, () => ({ chunks: retrieve(query, { topK, ws }) }));
+  return out.chunks;
+}
+
+async function retrieveWithFallbackRemote(query, { topK = 4, ws } = {}) {
+  if (!ai.enabled()) return retrieveWithFallback(query, { topK, ws });
+  const out = await viaService('retrieve-with-fallback', { query: String(query), chunks: remoteChunks(getIndex(ws)), top_k: topK }, ws, () => ({ chunks: retrieveWithFallback(query, { topK, ws }) }));
+  return out.chunks;
+}
+
+/** `excludeSourceDocId` is the serialisable form of `exclude`; a bare `exclude` function stays local. */
+async function similarChunksRemote(chunk, opts = {}) {
+  const { ws, exclude, excludeSourceDocId, k = 3, minCosine = 0.8, minCoverage = 0.35 } = opts;
+  const local = () => similarChunks(chunk, { ws, exclude: exclude || (excludeSourceDocId ? (c) => c.sourceDocId === excludeSourceDocId : undefined), k, minCosine, minCoverage });
+  if (!ai.enabled() || (exclude && !excludeSourceDocId)) return local();
+  const body = {
+    chunks: remoteChunks(getIndex(ws)),
+    chunk: { id: chunk.id, title: chunk.title, text: chunk.text, tags: chunk.tags || [] },
+    exclude_source_doc_id: excludeSourceDocId,
+    k,
+    min_cosine: minCosine,
+    min_coverage: minCoverage,
+  };
+  const out = await viaService('similar', body, ws, () => ({ hits: local() }));
+  return out.hits;
+}
+
+async function formatContextRemote(chunks) {
+  if (!ai.enabled()) return formatContext(chunks);
+  try {
+    return (await ai.post('/v1/rag/format-context', { chunks })).context;
+  } catch (err) {
+    if (err.status === 0 || err.status === 503) return formatContext(chunks);
+    throw err;
+  }
 }
 
 function listKnowledge(ws) {
@@ -606,6 +747,10 @@ module.exports = {
   retrieveWithFallback,
   similarChunks,
   formatContext,
+  retrieveRemote,
+  retrieveWithFallbackRemote,
+  similarChunksRemote,
+  formatContextRemote,
   listKnowledge,
   getStats,
   reload,
