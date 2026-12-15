@@ -1,0 +1,14 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "npm install",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "https://YOUR-BACKEND-HOST/api/$1" },
+    { "source": "/auth/(.*)", "destination": "https://YOUR-BACKEND-HOST/auth/$1" },
+    { "source": "/media/(.*)", "destination": "https://YOUR-BACKEND-HOST/media/$1" },
+    { "source": "/l/(.*)", "destination": "https://YOUR-BACKEND-HOST/l/$1" },
+    { "source": "/((?!api/|auth/|media/|l/).*)", "destination": "/index.html" }
+  ]
+}
