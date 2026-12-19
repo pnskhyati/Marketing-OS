@@ -118,24 +118,7 @@ const appAuth = require('./appAuth');
 
 app.set('trust proxy', 1);
 app.use(cookieParser());
-app.use(cors({
-    origin: function (origin, callback) {
-        if (IS_PROD) {
-            if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
-            return callback(new Error('Not allowed by CORS'));
-        }
-        if (
-            !origin ||
-            allowedOrigins.includes(origin) ||
-            /^https?:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)
-        ) {
-            callback(null, true);
-        } else {
-            callback(new Error('Not allowed by CORS'));
-        }
-    },
-    credentials: true
-}));
+app.use(require('./corsPolicy').createCors({ isProd: IS_PROD, allowedOrigins }));
 console.log('CORS Allowed Origins:', allowedOrigins);
 // Keep the raw bytes: webhook signatures (Meta X-Hub-Signature-256) are computed over them.
 app.use(express.json({
