@@ -15,6 +15,10 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 require('dotenv').config({ path: path.join(__dirname, '..', '.env.local') });
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
+if (process.env.STORAGE_EPHEMERAL === 'true') {
+    console.warn('[Storage] backend/data is TEMPORARY on this host (no persistent disk): company profile, documents, knowledge index, SEO/social data and channel tokens reset on restart. Users, leads, campaigns and content stay in MongoDB.');
+}
+
 const app = express();
 const PORT = process.env.PORT || 4000;
 const IS_PROD = process.env.NODE_ENV === 'production';
