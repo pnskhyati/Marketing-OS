@@ -9,6 +9,13 @@ services:
     buildCommand: npm install --include=dev && npm install --prefix backend --omit=dev && npm run build
     startCommand: npm run start --prefix backend
     healthCheckPath: /api/health
+    # Company profile, documents, knowledge index, SEO/social data, uploads and channel tokens are stored
+    # as files under backend/data. Without a persistent disk they are wiped on every deploy.
+    # A disk limits the service to one instance (fine for this app).
+    disk:
+      name: nexora-data
+      mountPath: /opt/render/project/src/backend/data
+      sizeGB: 2
     envVars:
       - key: NODE_VERSION
         value: "22"
@@ -32,4 +39,10 @@ services:
         sync: false
       - key: VERTEX_LOCATION
         value: us-central1
+      # Simplest way to run Gemini on Render: an AI Studio API key (no Google login/service account needed).
+      # Set GEMINI_USE_GEMINI_API=true and GEMINI_API_KEY in the dashboard. Leave VERTEX_PROJECT_ID empty then.
+      - key: GEMINI_USE_GEMINI_API
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
       # Provider credentials (LinkedIn, Meta, X, Google, WhatsApp, SMTP, ...) are set in the Render dashboard.
