@@ -1,0 +1,35 @@
+# Render Blueprint: runs the Express API and serves the built SPA from the same process.
+# The backend serves dist/ when NODE_ENV=production, so the browser and the API share one origin
+# and the session cookie works without any cross-site configuration.
+services:
+  - type: web
+    name: nexora
+    runtime: node
+    plan: starter
+    buildCommand: npm install --include=dev && npm install --prefix backend --omit=dev && npm run build
+    startCommand: npm run start --prefix backend
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      # Fail fast when MongoDB is unreachable instead of running on local files.
+      - key: REQUIRE_MONGO
+        value: "true"
+      - key: JWT_SECRET
+        generateValue: true
+      # Public URL of this service, e.g. https://nexora.onrender.com (also used for OAuth redirects and CORS).
+      - key: FRONTEND_URL
+        sync: false
+      - key: MONGODB_URI
+        sync: false
+      - key: APP_ADMIN_EMAIL
+        sync: false
+      - key: APP_ADMIN_PASSWORD
+        sync: false
+      - key: VERTEX_PROJECT_ID
+        sync: false
+      - key: VERTEX_LOCATION
+        value: us-central1
+      # Provider credentials (LinkedIn, Meta, X, Google, WhatsApp, SMTP, ...) are set in the Render dashboard.
